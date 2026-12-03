@@ -6,6 +6,8 @@ Exploratory analysis, purchase prediction and model explanation on the UCI **Onl
 
 **Live reports (no installation, no GitHub account needed): https://behram07.github.io/online-shoppers-analysis-r/**
 
+**Data source:** [UCI Machine Learning Repository – Online Shoppers Purchasing Intention Dataset](https://archive.ics.uci.edu/dataset/468/online+shoppers+purchasing+intention+dataset) (DOI: [10.24432/C5F88Q](https://doi.org/10.24432/C5F88Q))
+
 The analysis is split into three R Markdown notebooks. Each one is available as a rendered report, and the source code is in this repository:
 
 | Notebook | What it covers | Rendered |
@@ -17,6 +19,8 @@ The analysis is split into three R Markdown notebooks. Each one is available as 
 ## Dataset
 
 [Online Shoppers Purchasing Intention Dataset](https://archive.ics.uci.edu/dataset/468/online+shoppers+purchasing+intention+dataset) (UCI Machine Learning Repository, CC BY 4.0): 12,330 sessions with 17 features, one session per user over one year. 125 duplicate rows were removed, which leaves 12,205 sessions. Only about 16% of the sessions end in a purchase, so the classes are strongly imbalanced.
+
+Source: Sakar, C. O., Polat, S. O., Katircioglu, M. & Kastro, Y. (2019). *Real-time prediction of online shoppers' purchasing intention using multilayer perceptron and LSTM recurrent neural networks.* Neural Computing and Applications. Dataset: UCI Machine Learning Repository, [https://doi.org/10.24432/C5F88Q](https://doi.org/10.24432/C5F88Q).
 
 ## Approach and results
 
@@ -63,4 +67,4 @@ R, tidyverse, ggplot2, caret, ranger, pROC, iml, kernelshap, shapviz
 
 ## Author
 
-Behram Erol ([LinkedIn](https://www.linkedin.com/in/behramerol/))
+Behram Erol
