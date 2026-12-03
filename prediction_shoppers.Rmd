@@ -1,0 +1,608 @@
+---
+title: 'Prediction: Online Shoppers Purchasing Intention'
+output:
+  html_document:
+    toc: true
+    df_print: paged
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+editor_options:
+  chunk_output_type: inline
+---
+
+# 1. Introduction & Objective
+
+**Objective:** Predict whether a website session ends in a purchase (`Revenue = purchase`) or not (`no_purchase`).
+
+**Data:** Online Shoppers Purchasing Intention dataset (12,330 sessions, 17 features), prepared as in the exploratory analysis.
+
+**Models:**
+
+- *Logistic regression*
+- *Decision tree (CART)*
+- *K-Nearest Neighbors (kNN)*
+- *Random forest*
+
+**Evaluation:** AUC, accuracy, kappa, sensitivity, specificity and precision on an independent test set.
+
+**Central challenge:** The classes are **imbalanced**: only about 16% of the sessions end in a purchase. A model that always predicts `no_purchase` already reaches about 84% accuracy but does not find a single buyer. We therefore pay special attention to **sensitivity** (share of detected buyers) and examine whether a **cutoff** other than 0.5 gives better results.
+
+---
+
+# 2. Load Packages & Set Up the Environment
+
+```{r setup, message=FALSE, warning=FALSE}
+# Data & data wrangling
+library(readr)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(forcats)
+
+# Modeling & evaluation
+library(caret)
+library(ranger)
+library(rpart)
+library(rpart.plot)
+library(pROC)
+
+# Visualization
+library(ggplot2)
+library(RColorBrewer)
+
+# Reproducibility
+set.seed(42)
+
+theme_set(theme_minimal(base_size = 13))
+my_palette <- brewer.pal(8, "Set2")
+```
+
+> **Note:** All functions that can be masked by other packages (e.g. `select`, `train`, `rename`) are called with package names (`dplyr::select`, `caret::train`). This way the notebook also runs when packages such as `MASS` or `plyr` are still loaded in the R session.
+
+### Parallel processing
+
+```{r parallel-setup}
+library(parallel)
+library(doParallel)
+
+cores <- max(1, detectCores() - 1)
+cl <- makeCluster(cores)
+registerDoParallel(cl)
+
+cat("Parallel backend active with", cores, "cores.\n")
+```
+
+---
+
+# 3. Data Preparation
+
+The preparation corresponds to the exploratory analysis:
+
+1. Remove duplicates
+2. Convert durations from seconds to minutes
+3. Encode categorical variables as factors
+4. Merge rare categories (< 100 sessions) of `TrafficType`, `Browser` and `OperatingSystems` into `Other`
+5. Target variable `Revenue` as a factor with the levels `purchase` / `no_purchase`
+
+```{r data-load}
+df_raw <- readr::read_csv("data/online_shoppers_intention.csv", show_col_types = FALSE)
+
+# Remove duplicates
+df <- df_raw %>%
+  dplyr::distinct()
+
+cat("Removed duplicates:", nrow(df_raw) - nrow(df), "\n")
+cat("Missing values:", sum(is.na(df)), "\n")
+```
+
+```{r data-prep}
+# Duration in minutes
+df <- df %>%
+  dplyr::mutate(
+    Administrative_Min = Administrative_Duration / 60,
+    Informational_Min  = Informational_Duration / 60,
+    ProductRelated_Min = ProductRelated_Duration / 60
+  ) %>%
+  dplyr::select(-Administrative_Duration, -Informational_Duration, -ProductRelated_Duration)
+
+# Factors & target variable
+# "purchase" is the first level and therefore the positive class for caret
+df <- df %>%
+  dplyr::mutate(
+    dplyr::across(c(OperatingSystems, Browser, Region, TrafficType, Month, VisitorType), factor),
+    Weekend = as.integer(Weekend),
+    Revenue = factor(ifelse(Revenue, "purchase", "no_purchase"),
+                     levels = c("purchase", "no_purchase"))
+  )
+```
+
+### Merge rare categories
+
+```{r rare-levels}
+sort(table(df$TrafficType))
+sort(table(df$Browser))
+sort(table(df$OperatingSystems))
+```
+
+Many categories occur only very rarely. Such categories provide hardly any reliable information and can cause problems in cross-validation (a category is missing in one fold but appears in the test data). We therefore merge all categories with fewer than 100 sessions into `Other`.
+
+```{r lump-levels}
+df <- df %>%
+  dplyr::mutate(dplyr::across(c(TrafficType, Browser, OperatingSystems),
+                              ~ forcats::fct_lump_min(.x, min = 100, other_level = "Other")))
+
+table(df$TrafficType)
+table(df$Browser)
+table(df$OperatingSystems)
+```
+
+---
+
+# 4. Train-Test Split (80 / 20)
+
+We split the data in a **stratified** way: the share of purchases is the same in the training and test data.
+
+```{r train-test-split}
+set.seed(42)
+idx <- caret::createDataPartition(df$Revenue, p = 0.8, list = FALSE)
+train <- df[idx, ]
+test  <- df[-idx, ]
+
+cat("Training data:", nrow(train), "sessions | Test data:", nrow(test), "sessions\n")
+prop.table(table(Train = train$Revenue))
+prop.table(table(Test = test$Revenue))
+```
+
+---
+
+# 5. Training Settings & Helper Functions
+
+- **5-fold cross-validation** with **identical folds** for all models, so that the models can be compared fairly.
+- **Optimization metric: ROC/AUC.** It is independent of the cutoff and is not distorted by the class imbalance.
+- `savePredictions = "final"` stores the out-of-fold predictions. Later we use them to choose the cutoff **without the test data**.
+
+```{r train-control}
+set.seed(42)
+cv_folds <- caret::createFolds(train$Revenue, k = 5, returnTrain = TRUE)
+
+control <- caret::trainControl(
+  method = "cv",
+  number = 5,
+  index = cv_folds,
+  classProbs = TRUE,
+  summaryFunction = caret::twoClassSummary,
+  savePredictions = "final",
+  allowParallel = TRUE
+)
+metric <- "ROC"
+```
+
+```{r helpers}
+# Test AUC for the class "purchase"
+auc_test <- function(prob_purchase, truth = test$Revenue) {
+  as.numeric(pROC::auc(pROC::roc(response = truth, predictor = prob_purchase,
+                                 levels = c("no_purchase", "purchase"), direction = "<", quiet = TRUE)))
+}
+
+# Performance measures of a model on the test data for a given cutoff
+evaluate <- function(prob_purchase, model_name, cutoff = 0.5, truth = test$Revenue) {
+  pred <- factor(ifelse(prob_purchase >= cutoff, "purchase", "no_purchase"),
+                 levels = c("purchase", "no_purchase"))
+  cm <- caret::confusionMatrix(pred, truth, positive = "purchase")
+  tibble::tibble(
+    Model       = model_name,
+    Cutoff      = cutoff,
+    AUC         = auc_test(prob_purchase, truth),
+    Accuracy    = cm$overall[["Accuracy"]],
+    Kappa       = cm$overall[["Kappa"]],
+    Sensitivity = cm$byClass[["Sensitivity"]],
+    Specificity = cm$byClass[["Specificity"]],
+    Precision   = cm$byClass[["Pos Pred Value"]]
+  )
+}
+```
+
+### Baseline: always predict `no_purchase`
+
+Every model has to measure itself against this trivial prediction.
+
+```{r baseline}
+baseline_pred <- factor(rep("no_purchase", nrow(test)), levels = c("purchase", "no_purchase"))
+caret::confusionMatrix(baseline_pred, test$Revenue, positive = "purchase")
+```
+
+> The baseline already reaches an accuracy of about 84% but detects **not a single buyer** (sensitivity = 0). Accuracy alone is therefore not a meaningful performance measure for these data.
+
+---
+
+# 6. Model Training
+
+## 6.1 Logistic regression
+
+```{r glm}
+set.seed(42)
+m_glm <- caret::train(
+  Revenue ~ .,
+  data = train,
+  method = "glm",
+  family = "binomial",
+  metric = metric,
+  trControl = control
+)
+m_glm
+```
+
+```{r glm-summary}
+summary(m_glm$finalModel)
+```
+
+### Odds ratios
+
+`glm` models the probability of the **second** factor level, here `no_purchase`. So that the odds ratios refer to a **purchase**, we use the negative coefficients: $OR = e^{-\beta}$.
+
+- $OR > 1$: The feature **increases** the odds of a purchase.
+- $OR < 1$: The feature **decreases** the odds of a purchase.
+
+```{r odds-ratios}
+odds_ratios <- tibble::tibble(
+  Variable   = names(coef(m_glm$finalModel)),
+  Odds_Ratio = exp(-coef(m_glm$finalModel)),
+  p_value    = summary(m_glm$finalModel)$coefficients[, 4]
+) %>%
+  dplyr::filter(Variable != "(Intercept)") %>%
+  dplyr::arrange(dplyr::desc(Odds_Ratio)) %>%
+  dplyr::mutate(dplyr::across(c(Odds_Ratio, p_value), ~ round(.x, 3)))
+
+odds_ratios
+```
+
+> **Interpretation:** For numeric features the odds ratio refers to an increase by **one unit**, for categorical features to the comparison with the **reference category** (for `Month` this is August, the first category in alphabetical order). Example: `MonthNov` has an odds ratio of about 1.5, i.e. in November the odds of a purchase are about 1.5 times as high as in August, all other features being equal. Since the numeric features have very different scales, their odds ratios are hard to compare with each other. A fair comparison is provided by the standardized bootstrap coefficients in Section 9.
+
+## 6.2 Decision tree (CART)
+
+```{r rpart}
+set.seed(42)
+m_rpart <- caret::train(
+  Revenue ~ .,
+  data = train,
+  method = "rpart",
+  metric = metric,
+  trControl = control,
+  tuneLength = 10
+)
+m_rpart
+```
+
+```{r rpart-plot, fig.width=10, fig.height=6}
+rpart.plot::rpart.plot(m_rpart$finalModel, extra = 104, varlen = 0, box.palette = "GnBu")
+```
+
+> **Interpretation:** The first and most important split is **`PageValues >= 1`**. On the right end up about 78% of all sessions (no valuable pages visited), of which only about 4% buy. Only within the sessions with `PageValues >= 1` does the tree distinguish further, mainly by `BounceRates`, the month of November, `ExitRates` and the time on product pages. The tree is easy to read, but its predictions are coarse: it assigns only as many different probabilities as it has leaves. This explains the angular ROC curve and the lower AUC in Section 7.
+
+## 6.3 K-Nearest Neighbors (kNN)
+
+kNN is based on distances between sessions. Since the features have very different scales (e.g. `ProductRelated_Min` up to over 1,000 minutes, `ExitRates` between 0 and 0.2), they are **standardized** beforehand (`center`, `scale`).
+
+```{r knn}
+set.seed(42)
+m_knn <- caret::train(
+  Revenue ~ .,
+  data = train,
+  method = "knn",
+  metric = metric,
+  trControl = control,
+  preProcess = c("center", "scale"),
+  tuneGrid = expand.grid(k = c(5, 15, 25, 51, 101, 151, 201, 301))
+)
+m_knn
+```
+
+```{r knn-plot, fig.width=8, fig.height=4}
+ggplot(m_knn$results, aes(x = k, y = ROC)) +
+  geom_line(color = my_palette[3], linewidth = 1) +
+  geom_point(color = my_palette[3], size = 3) +
+  labs(title = "kNN: CV AUC as a function of k", x = "Number of neighbors k", y = "CV AUC")
+```
+
+> **Interpretation:** The CV AUC keeps rising slowly with increasing k (up to about 0.81), but at the same time the sensitivity at cutoff 0.5 falls almost to 0. With very many neighbors, the neighbors are almost always predominantly non-buyers (84% of the data), so the predicted purchase probability hardly ever rises above 0.5. Testing an even larger k is therefore not worthwhile. kNN is fundamentally not very suitable for these data: after dummy encoding there are 53 dimensions, and the strong signal of `PageValues` is drowned out in the distances by all the other, mostly uninformative features.
+
+## 6.4 Random forest
+
+```{r rf}
+set.seed(42)
+m_rf <- caret::train(
+  Revenue ~ .,
+  data = train,
+  method = "ranger",
+  metric = metric,
+  trControl = control,
+  importance = "impurity",
+  tuneGrid = expand.grid(
+    mtry = c(3, 5, 8),
+    splitrule = "gini",
+    min.node.size = 10
+  )
+)
+m_rf
+```
+
+```{r rf-importance, fig.width=9, fig.height=5}
+rf_imp <- caret::varImp(m_rf)$importance %>%
+  tibble::rownames_to_column("Feature") %>%
+  dplyr::arrange(dplyr::desc(Overall)) %>%
+  head(15)
+
+ggplot(rf_imp, aes(x = reorder(Feature, Overall), y = Overall)) +
+  geom_col(fill = my_palette[2], width = 0.7) +
+  coord_flip() +
+  labs(title = "Random forest: top 15 features", subtitle = "Gini impurity, scaled to 0-100",
+       x = NULL, y = "Importance")
+```
+
+> **Interpretation:** The best result is obtained with `mtry = 8` (CV AUC about 0.93). Here too, `PageValues` is by far the most important feature, followed by `ExitRates`, the time on product pages and `BounceRates`. A more detailed analysis of the importance (permutation importance, SHAP) and of feature selection follows in the notebook `feature_selection_und_xai.Rmd`.
+
+---
+
+# 7. Model Comparison
+
+## 7.1 Stability across the folds
+
+Since all models were trained with the same folds, we can compare their CV results directly.
+
+```{r resamples, fig.width=9, fig.height=4}
+models <- list(glm = m_glm, rpart = m_rpart, knn = m_knn, rf = m_rf)
+
+cv_results <- caret::resamples(models)
+summary(cv_results)
+
+cv_results$values %>%
+  dplyr::select(Resample, dplyr::ends_with("~ROC")) %>%
+  tidyr::pivot_longer(-Resample, names_to = "Model", values_to = "AUC") %>%
+  dplyr::mutate(Model = sub("~ROC", "", Model)) %>%
+  ggplot(aes(x = reorder(Model, AUC), y = AUC, fill = Model)) +
+  geom_boxplot(show.legend = FALSE, width = 0.5) +
+  geom_jitter(width = 0.1, size = 2, show.legend = FALSE) +
+  scale_fill_brewer(palette = "Set2") +
+  coord_flip() +
+  labs(title = "CV AUC per fold", x = NULL, y = "AUC")
+```
+
+> **Interpretation:** The ranking is stable across all folds: the random forest (mean about 0.93) is ahead of logistic regression (about 0.89), the decision tree (about 0.86) and kNN (about 0.81) in **every** fold. The spread between the folds is small at about ±0.02. The differences between the models are therefore not due to chance in a particular data split.
+
+## 7.2 Comparison on the test data (cutoff 0.5)
+
+```{r test-comparison}
+test_probs <- lapply(models, function(m) predict(m, newdata = test, type = "prob")[, "purchase"])
+
+results_05 <- dplyr::bind_rows(
+  lapply(names(test_probs), function(n) evaluate(test_probs[[n]], n, cutoff = 0.5))
+) %>%
+  dplyr::arrange(dplyr::desc(AUC))
+
+results_05 %>% dplyr::mutate(dplyr::across(where(is.numeric), ~ round(.x, 3)))
+```
+
+> **Interpretation:** As with the cardio dataset, **accuracy is high for all models** (85–90%) but only slightly above the baseline of about 84%. AUC and sensitivity are more informative:
+>
+> - **Random forest** has the highest AUC (about 0.93) and detects a good half of the buyers at cutoff 0.5 (sensitivity about 0.55).
+> - **Logistic regression:** good AUC (about 0.89), but only about 39% of the buyers are detected.
+> - **Decision tree:** similar sensitivity to the random forest, but a clearly lower AUC. Its probabilities are coarse and less suitable for ranking sessions.
+> - **kNN** almost always predicts `no_purchase` (sensitivity about 0.02, kappa about 0.03) and is therefore hardly better than the baseline.
+>
+> At cutoff 0.5, **all models miss a large part of the buyers**.
+
+## 7.3 ROC curves
+
+```{r roc-curves, fig.width=7, fig.height=6}
+roc_list <- lapply(test_probs, function(p)
+  pROC::roc(test$Revenue, p, levels = c("no_purchase", "purchase"), direction = "<", quiet = TRUE))
+names(roc_list) <- sprintf("%s (AUC = %.3f)", names(roc_list), sapply(roc_list, pROC::auc))
+
+pROC::ggroc(roc_list, legacy.axes = TRUE, linewidth = 1) +
+  geom_abline(linetype = "dashed", color = "gray50") +
+  scale_color_brewer(palette = "Set2") +
+  labs(title = "ROC curves on the test data",
+       x = "1 - Specificity (false positive rate)", y = "Sensitivity (true positive rate)",
+       color = "Model")
+```
+
+> **Interpretation:** The ROC curve of the random forest lies above the other curves almost everywhere: at every desired false positive rate it detects the most buyers. The curve of the decision tree consists of a few straight segments because it outputs only a few different probabilities. kNN lies clearly below the other models.
+
+## 7.4 Overfitting check: CV vs. test
+
+If the test AUC is clearly below the CV AUC, the model has memorized the training data.
+
+```{r overfitting}
+tibble::tibble(
+  Model    = names(models),
+  CV_AUC   = sapply(models, function(m) max(m$results$ROC)),
+  Test_AUC = sapply(test_probs, auc_test)
+) %>%
+  dplyr::mutate(Difference = Test_AUC - CV_AUC) %>%
+  dplyr::mutate(dplyr::across(where(is.numeric), ~ round(.x, 3)))
+```
+
+> **Interpretation:** CV and test AUC agree to within less than 0.01 for all models. There is **no sign of overfitting**: the models generalize to unseen sessions just as well as in cross-validation.
+
+---
+
+# 8. Choosing a Different Cutoff
+
+All models output probabilities. By default, a purchase is predicted from $P(\text{purchase}) \geq 0.5$. With imbalanced classes this value is usually too high: the model almost always predicts `no_purchase`.
+
+## 8.1 Distribution of the predicted probabilities
+
+```{r prob-boxplot, fig.width=8, fig.height=4.5}
+tibble::tibble(prob = test_probs$rf, true_label = test$Revenue) %>%
+  ggplot(aes(x = true_label, y = prob, fill = true_label)) +
+  geom_boxplot(show.legend = FALSE, width = 0.5) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "gray40") +
+  scale_fill_manual(values = my_palette[1:2]) +
+  labs(title = "Random forest: predicted purchase probability by actual class",
+       subtitle = "Dashed line: default cutoff 0.5",
+       x = "Actual class", y = "P(purchase)")
+```
+
+> **Interpretation:** Non-buyers receive almost exclusively very low probabilities. For buyers, in contrast, the probabilities vary widely, and a large part lies **below 0.5**. These buyers are classified as `no_purchase` at the default cutoff, although the model rates them clearly higher than typical non-buyers. A lower cutoff can capture them.
+
+## 8.2 Choosing the cutoff on the CV predictions
+
+We choose the cutoff with the **Youden index** ($J = \text{sensitivity} + \text{specificity} - 1$), which weights both types of error equally.
+
+**Important:** The cutoff is determined on the **out-of-fold predictions of the cross-validation**, **not** on the test data. If we optimized it on the test data, the subsequent evaluation on the same data would be too optimistic.
+
+```{r cutoff-cv, fig.width=8, fig.height=4.5}
+# Out-of-fold predictions of the random forest (best tuning parameters)
+cv_pred <- m_rf$pred
+roc_cv <- pROC::roc(cv_pred$obs, cv_pred$purchase,
+                    levels = c("no_purchase", "purchase"), direction = "<", quiet = TRUE)
+
+best_cutoff <- pROC::coords(roc_cv, "best", best.method = "youden", ret = "threshold")$threshold[1]
+cat(sprintf("Optimal cutoff (Youden, CV): %.3f\n", best_cutoff))
+
+# Sensitivity & specificity across all cutoffs
+pROC::coords(roc_cv, "all", ret = c("threshold", "sensitivity", "specificity")) %>%
+  dplyr::filter(is.finite(threshold)) %>%
+  tidyr::pivot_longer(-threshold, names_to = "Measure", values_to = "Value") %>%
+  ggplot(aes(x = threshold, y = Value, color = Measure)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = c(0.5, best_cutoff), linetype = c("dashed", "solid"), color = "gray30") +
+  scale_color_manual(values = my_palette[c(1, 2)]) +
+  labs(title = "Random forest: sensitivity and specificity by cutoff (CV)",
+       subtitle = sprintf("Dashed: 0.5 | Solid: Youden cutoff %.2f", best_cutoff),
+       x = "Cutoff", y = "Value")
+```
+
+## 8.3 Effect on the test data
+
+```{r cutoff-test}
+dplyr::bind_rows(
+  evaluate(test_probs$rf, "rf", cutoff = 0.5),
+  evaluate(test_probs$rf, "rf", cutoff = best_cutoff)
+) %>%
+  dplyr::mutate(dplyr::across(where(is.numeric), ~ round(.x, 3)))
+```
+
+```{r cutoff-confusion}
+pred_cutoff <- factor(ifelse(test_probs$rf >= best_cutoff, "purchase", "no_purchase"),
+                      levels = c("purchase", "no_purchase"))
+caret::confusionMatrix(pred_cutoff, test$Revenue, positive = "purchase")
+```
+
+> **Interpretation:** The Youden cutoff is about **0.17**, i.e. roughly the share of buyers in the data (about 16%). On the test data it changes the result clearly:
+>
+> | | Cutoff 0.5 | Cutoff about 0.17 |
+> |:---|:---:|:---:|
+> | Sensitivity (detected buyers) | about 55% | **about 88%** |
+> | Specificity | about 96% | about 84% |
+> | Precision (share of real buyers among the predictions) | about 72% | about 50% |
+> | Accuracy | about 90% | about 85% |
+>
+> The lower cutoff detects **clearly more buyers**, but in return a larger part of the non-buyers is wrongly classified as buyers. The AUC does not change, since it is independent of the cutoff. Which cutoff is better depends on the use case: if, for example, potential buyers are to be shown a discount, it is usually cheaper to also address some non-buyers than to miss half of the buyers.
+
+---
+
+# 9. Bootstrap Analysis of the Regression Coefficients
+
+How **stable** are the coefficients of the logistic regression?
+
+- From the training data, B = 200 bootstrap samples are drawn (sampling with replacement).
+- On each sample a logistic regression is fitted and the coefficients are stored.
+- For each coefficient we compute the mean, the standard deviation and a 95% confidence interval.
+
+Two adjustments compared with the simple variant:
+
+1. The numeric features are **standardized**. As a result, each coefficient means "effect per standard deviation", and the coefficients become comparable with each other.
+2. The signs are flipped so that **positive coefficients increase the purchase probability** (see odds ratios in 6.1).
+
+No cross-validation is needed for the coefficients themselves, so we use `glm()` directly. This is much faster.
+
+```{r bootstrap, warning=FALSE}
+# Standardize numeric features (parameters from the training data)
+num_cols <- names(train)[sapply(train, is.numeric)]
+train_std <- train %>%
+  dplyr::mutate(dplyr::across(dplyr::all_of(num_cols), ~ as.numeric(scale(.x))))
+
+B <- 200
+coeff_list <- vector("list", B)
+
+for (b in 1:B) {
+  set.seed(b)
+  idx_boot <- sample(seq_len(nrow(train_std)), nrow(train_std), replace = TRUE)
+  fit <- stats::glm(Revenue ~ ., data = train_std[idx_boot, ], family = binomial)
+  coeff_list[[b]] <- -coef(fit)   # flip the sign: positive = increases P(purchase)
+}
+
+# Combine rows by name (in case a level is missing in a sample)
+coeff_matrix <- dplyr::bind_rows(lapply(coeff_list, function(x) as.data.frame(t(x)))) %>%
+  dplyr::select(-`(Intercept)`)
+
+summary_coeffs <- tibble::tibble(
+  Variable = names(coeff_matrix),
+  Mean     = sapply(coeff_matrix, mean, na.rm = TRUE),
+  SD       = sapply(coeff_matrix, sd, na.rm = TRUE),
+  CI_low   = sapply(coeff_matrix, quantile, 0.025, na.rm = TRUE),
+  CI_high  = sapply(coeff_matrix, quantile, 0.975, na.rm = TRUE)
+) %>%
+  dplyr::mutate(Stable = CI_low > 0 | CI_high < 0) %>%
+  dplyr::arrange(dplyr::desc(abs(Mean)))
+
+summary_coeffs %>% dplyr::mutate(dplyr::across(where(is.numeric), ~ round(.x, 3)))
+```
+
+### Visualization of the bootstrap coefficients
+
+For better readability we show the 25 coefficients with the largest mean magnitude.
+
+```{r bootstrap-plot, fig.width=10, fig.height=8}
+top_vars <- head(summary_coeffs$Variable, 25)
+
+coeff_matrix %>%
+  dplyr::select(dplyr::all_of(top_vars)) %>%
+  tidyr::pivot_longer(dplyr::everything(), names_to = "Variable", values_to = "Coefficient") %>%
+  dplyr::left_join(summary_coeffs %>% dplyr::select(Variable, Mean, Stable), by = "Variable") %>%
+  ggplot(aes(x = reorder(Variable, Mean), y = Coefficient, fill = Stable)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  geom_boxplot(outlier.size = 0.5, width = 0.6) +
+  coord_flip(ylim = c(-2, 2)) +
+  scale_fill_manual(values = c(`TRUE` = my_palette[1], `FALSE` = "gray85"),
+                    labels = c(`TRUE` = "95% CI excludes 0", `FALSE` = "95% CI contains 0")) +
+  labs(title = "Bootstrap distribution of the regression coefficients (B = 200)",
+       subtitle = "Numeric features standardized | positive = increases the purchase probability",
+       x = NULL, y = "Coefficient (beta)", fill = NULL)
+```
+
+> **Interpretation:**
+>
+> - **`PageValues`** has by far the largest and most stable effect: about **+1.7 per standard deviation** (95% CI about 1.5 to 1.9). This corresponds to an odds ratio of about $e^{1.7} \approx 5$ per standard deviation (about 19 units).
+> - **`ExitRates`** stably lowers the purchase probability (about −0.7 per standard deviation).
+> - **Month:** Compared with August, the purchase probability is stably lower in March, May and December and higher in November.
+> - **`VisitorType = Returning_Visitor`** lowers the purchase probability slightly but stably.
+> - Some `TrafficType` categories (e.g. 8 and 13) show stable effects. They probably stand for particular access paths (e.g. advertising campaigns), whose meaning is not documented in the dataset.
+> - **Caution with `MonthFeb` and `Browser3`:** These coefficients look very large but fluctuate extremely (SD about 3). In February there are only **3 purchases** in the whole dataset, for browser 3 only **5**. With so few purchases, the logistic regression cannot estimate the effect reliably (quasi-separation). These coefficients should **not be interpreted**, even though their confidence interval does not contain 0.
+> - The confidence intervals of most of the other categories (`Region`, `Browser`, `OperatingSystems`) contain 0. For these features **no reliable effect** can be demonstrated.
+
+---
+
+# 10. Conclusion
+
+1. **Best model: random forest** with a test AUC of about **0.93**, followed by logistic regression (about 0.89). The ranking is stable across all CV folds, and there is no sign of overfitting.
+2. **Accuracy is misleading:** All models reach 85–90% accuracy, but the trivial prediction "no purchase" already reaches about 84%. Because of the class imbalance, AUC, sensitivity and kappa are the more informative measures.
+3. **The cutoff is decisive:** At the default cutoff of 0.5, even the random forest detects only a good half of the buyers. With a cutoff of about 0.17 chosen on the CV data, the sensitivity rises to about 88% at a specificity of about 84%.
+4. **Most important drivers:** `PageValues` (strongly positive), `ExitRates` (negative), the month (November positive) and the visitor type. Most technical features (`Browser`, `Region`, `OperatingSystems`) have no reliable effect.
+5. **kNN is unsuitable** for these data: even with an optimized k it remains far behind the other models.
+
+**Limitation:** The predictive power depends strongly on `PageValues`. This value is calculated from pages visited before a purchase and is therefore closely tied to the target variable. For a prediction **early in a session** the performance would probably be clearly lower. This question as well as feature selection and XAI analysis are explored in more depth in the notebook `feature_selection_und_xai.Rmd`.
+
+---
+
+# 11. Clean Up the Parallel Environment
+
+```{r teardown}
+stopCluster(cl)
+registerDoSEQ()
+cat("Cluster stopped.\n")
+```

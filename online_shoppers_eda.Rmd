@@ -1,0 +1,978 @@
+---
+title: "Online Shoppers Purchasing Intention – Exploratory Data Analysis"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+  html_notebook:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.5)
+```
+
+## Introduction
+
+The goal of this analysis is to find out which factors are related to whether a session in an online shop ends in a purchase (`Revenue`). The basis is the *Online Shoppers Purchasing Intention* dataset (UCI). The analysis is descriptive and diagnostic: we look at distributions and relationships and check selected differences with hypothesis tests.
+
+### Variable description
+
+The dataset contains 12,330 sessions from one year; each session belongs to a different user.
+
+| Variable | Meaning |
+|---|---|
+| Administrative / _Duration | Number of account-management pages visited and the time spent on them (seconds) |
+| Informational / _Duration | Number of information pages (e.g. contact, address) and the time spent on them (seconds) |
+| ProductRelated / _Duration | Number of product pages and the time spent on them (seconds) |
+| BounceRates | Average bounce rate of the visited pages: share of visitors who enter the site on this page and leave without any further action |
+| ExitRates | Average exit rate: share of page views that were the last page of the session |
+| PageValues | Average value of the pages visited before a purchase |
+| SpecialDay | Closeness of the session date to a special day (e.g. Valentine's Day, Mother's Day), value between 0 and 1 |
+| Month | Month of the session |
+| Weekend | Whether the session took place on a weekend (TRUE/FALSE) |
+| OperatingSystems, Browser, Region, TrafficType | Category codes for operating system, browser, region and traffic source |
+| VisitorType | New, returning or other visitor |
+| **Revenue** | **Target variable:** whether the session ended with a purchase (TRUE/FALSE) |
+
+The three duration variables were converted to minutes in the analysis (`_Min`).
+
+### Packages
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(readr)
+library(tidyr)
+library(forcats)
+library(ggcorrplot)
+
+ggplot2::theme_set(ggplot2::theme_minimal(base_size = 12))
+```
+
+All functions whose names also exist in other packages (e.g. `select`, `filter`, `rename`) are called with a package prefix (`dplyr::select`). This way the notebook also works when other packages such as `MASS` or `plyr` are loaded.
+
+### Helper functions
+
+To make all plots consistent and easy to read, we use a few small helper functions:
+
+- `share_plot()`: bar chart of a categorical variable with the **share** of each category above the bar.
+- `purchase_rate_plot()`: **purchase rate** per category. Above each bar are the purchase rate and the number of sessions (n); the dashed line shows the purchase rate of all sessions (15.6%). Bars above the line therefore mean "above-average purchases".
+- `purchase_rate_tab()`: the same numbers as a table.
+- `purchase_rate_group_plot()`: splits a numeric variable into value ranges (quartiles, with "0" as its own group if there are many zeros) and shows the purchase rate per range. For skewed variables with many zeros this is easier to read than a boxplot.
+
+```{r}
+# Colors and number format (English: decimal point, comma as thousands separator)
+main_color <- "steelblue"
+purchase_colors <- c("No purchase" = "grey70", "Purchase" = "#1b9e77")
+
+pct <- function(x, acc = 0.1) scales::percent(x, accuracy = acc, decimal.mark = ".", big.mark = ",")
+num <- function(x) format(x, big.mark = ",", decimal.mark = ".", scientific = FALSE, trim = TRUE)
+fmt_value <- function(x) format(signif(x, 3), big.mark = ",", decimal.mark = ".",
+                                scientific = FALSE, trim = TRUE, drop0trailing = TRUE)
+
+# Univariate: number and share of sessions per category
+share_plot <- function(data, var, title, xlab = NULL, sort_bars = FALSE) {
+  tab <- data %>%
+    dplyr::count(.data[[var]], name = "n") %>%
+    dplyr::mutate(share = n / sum(n))
+  tab$cat <- factor(tab[[var]])
+  if (sort_bars) tab$cat <- stats::reorder(tab$cat, -tab$n)
+  ggplot(tab, aes(x = cat, y = n)) +
+    geom_col(fill = main_color) +
+    geom_text(aes(label = pct(share)), vjust = -0.4, size = 3.3) +
+    scale_y_continuous(labels = num, expand = expansion(mult = c(0, 0.12))) +
+    labs(title = title, x = xlab, y = "Number of sessions")
+}
+
+# Bivariate: purchase rate per category as a table
+purchase_rate_tab <- function(data, var) {
+  tab <- data %>%
+    dplyr::group_by(.data[[var]]) %>%
+    dplyr::summarise(Sessions = dplyr::n(), Purchases = sum(Revenue), .groups = "drop") %>%
+    dplyr::mutate(Share_of_sessions = pct(Sessions / sum(Sessions)),
+                  Purchase_rate = pct(Purchases / Sessions),
+                  Sessions = num(Sessions),
+                  Purchases = num(Purchases))
+  names(tab) <- c(var, "Sessions", "Purchases", "Share of sessions", "Purchase rate")
+  knitr::kable(tab, align = "lrrrr")
+}
+
+# Bivariate: purchase rate per category as a bar chart
+purchase_rate_plot <- function(data, var, title, xlab = NULL, sort_bars = FALSE) {
+  overall <- mean(data$Revenue)
+  tab <- data %>%
+    dplyr::group_by(.data[[var]]) %>%
+    dplyr::summarise(n = dplyr::n(), rate = mean(Revenue), .groups = "drop")
+  tab$cat <- factor(tab[[var]])
+  if (sort_bars) tab$cat <- stats::reorder(tab$cat, -tab$rate)
+  ggplot(tab, aes(x = cat, y = rate)) +
+    geom_col(fill = purchase_colors[["Purchase"]]) +
+    geom_hline(yintercept = overall, linetype = "dashed", color = "gray30") +
+    geom_text(aes(label = paste0(pct(rate), "\n(n = ", num(n), ")")),
+              vjust = -0.25, size = 3, lineheight = 0.9) +
+    scale_y_continuous(labels = function(x) pct(x, 1), expand = expansion(mult = c(0, 0.2))) +
+    labs(title = title,
+         subtitle = paste0("Dashed line: purchase rate of all sessions (", pct(overall), ")"),
+         x = xlab, y = "Purchase rate")
+}
+
+# Split a numeric variable into value ranges:
+# - with custom breaks (breaks + names), e.g. for page counts
+# - otherwise quartiles; with many zeros (> 10%) "0" becomes its own group
+group_numeric <- function(x, k = 4, breaks = NULL, names = NULL) {
+  if (!is.null(breaks)) {
+    return(cut(x, breaks = breaks, labels = names, include.lowest = TRUE))
+  }
+  if (mean(x == 0) > 0.1) {
+    pos <- x[x > 0]
+    br <- unique(stats::quantile(pos, probs = seq(0, 1, length.out = k + 1)))
+    labs <- paste0(fmt_value(head(br, -1)), " - ", fmt_value(br[-1]))
+    g <- as.character(cut(x, breaks = br, labels = labs, include.lowest = TRUE))
+    g[x == 0] <- "0"
+    factor(g, levels = c("0", labs))
+  } else {
+    br <- unique(stats::quantile(x, probs = seq(0, 1, length.out = k + 1)))
+    labs <- paste0(fmt_value(head(br, -1)), " - ", fmt_value(br[-1]))
+    cut(x, breaks = br, labels = labs, include.lowest = TRUE)
+  }
+}
+
+purchase_rate_group_plot <- function(data, var, title, xlab, k = 4, breaks = NULL, names = NULL) {
+  data$.group <- group_numeric(data[[var]], k, breaks, names)
+  purchase_rate_plot(data, ".group", title, xlab)
+}
+```
+
+### Load the data
+
+```{r}
+df <- readr::read_csv("data/online_shoppers_intention.csv")
+```
+
+## Data overview and cleaning
+
+### Structure of the data
+
+```{r}
+head(df)
+```
+
+```{r}
+dim(df)
+```
+
+```{r}
+str(df)
+```
+
+```{r}
+summary(df)
+```
+
+The dataset consists of 12,330 sessions and 18 variables; each row is one visit session. OperatingSystems, Browser, Region and TrafficType look numeric but are category codes. Their means in `summary()` are therefore not meaningful.
+
+### Missing values
+
+```{r}
+colSums(is.na(df))
+```
+
+There are no missing values in any column.
+
+### Duplicates
+
+```{r}
+sum(duplicated(df))
+```
+
+```{r}
+new_df <- df %>%
+  dplyr::distinct() %>%
+  dplyr::mutate(
+    Administrative_Min = Administrative_Duration / 60,
+    Informational_Min = Informational_Duration / 60,
+    ProductRelated_Min = ProductRelated_Duration / 60
+  ) %>%
+  dplyr::select(-Administrative_Duration, -Informational_Duration, -ProductRelated_Duration)
+```
+
+```{r}
+nrow(df)
+nrow(new_df)
+```
+
+The dataset contains 125 duplicate rows (about 1% of the data). All of them are one-page sessions that were abandoned immediately, without a purchase. Since the variables are very coarse (page counts, rates, etc.), they could actually come from different visitors who did the same thing. So this is not clearly a data error. Removing them hardly affects our analysis. We removed them so that, in later model training, the same row does not end up in both the training and the test set and make the results look better than they are (data leakage).
+
+### Converting durations to minutes
+
+```{r}
+summary(new_df$ProductRelated_Min)
+```
+
+```{r}
+summary(new_df$Administrative_Min)
+```
+
+```{r}
+summary(new_df$Informational_Min)
+```
+
+The durations were converted from seconds to minutes. All three duration variables are strongly right-skewed: on product pages the median is about 10 minutes, the mean 20 minutes, and the longest session is over 1,000 minutes. In about half of the sessions no time was spent on administrative pages, and in 80% no time on information pages.
+
+### Preparing variables for presentation
+
+For readable plots we create labeled versions of the variables. The original variables remain unchanged.
+
+```{r}
+new_df <- new_df %>%
+  dplyr::mutate(
+    Month = factor(Month, levels = c("Feb", "Mar", "May", "June", "Jul",
+                                     "Aug", "Sep", "Oct", "Nov", "Dec")),
+    # Target variable as text instead of TRUE/FALSE
+    Purchase = factor(Revenue, levels = c(FALSE, TRUE), labels = c("No purchase", "Purchase")),
+    DayType = factor(Weekend, levels = c(FALSE, TRUE), labels = c("Weekday", "Weekend")),
+    VisitorGroup = factor(VisitorType,
+                          levels = c("New_Visitor", "Returning_Visitor", "Other"),
+                          labels = c("New", "Returning", "Other")),
+    # Category codes as factors; codes with fewer than 100 sessions become "Other"
+    OS_grp = forcats::fct_lump_min(factor(OperatingSystems), min = 100, other_level = "Other"),
+    Browser_grp = forcats::fct_lump_min(factor(Browser), min = 100, other_level = "Other"),
+    Region_grp = forcats::fct_lump_min(factor(Region), min = 100, other_level = "Other"),
+    Traffic_grp = forcats::fct_lump_min(factor(TrafficType), min = 100, other_level = "Other")
+  )
+```
+
+## Univariate analysis
+
+In the univariate analysis we look at each variable on its own: how is it distributed, how many zeros are there, how skewed is it?
+
+### Overview of all numeric variables
+
+```{r}
+num_vars <- c("Administrative", "Administrative_Min", "Informational", "Informational_Min",
+              "ProductRelated", "ProductRelated_Min", "BounceRates", "ExitRates",
+              "PageValues", "SpecialDay")
+
+# Skewness: 0 = symmetric, > 0 = right-skewed (long tail to the right)
+skewness <- function(x) mean((x - mean(x))^3) / stats::sd(x)^3
+
+overview <- new_df %>%
+  dplyr::select(dplyr::all_of(num_vars)) %>%
+  tidyr::pivot_longer(dplyr::everything(), names_to = "Variable", values_to = "Value") %>%
+  dplyr::mutate(Variable = factor(Variable, levels = num_vars)) %>%
+  dplyr::group_by(Variable) %>%
+  dplyr::summarise(Min = min(Value),
+                   Q1 = stats::quantile(Value, 0.25),
+                   Median = stats::median(Value),
+                   Mean = mean(Value),
+                   Q3 = stats::quantile(Value, 0.75),
+                   Max = max(Value),
+                   `Share of zeros` = pct(mean(Value == 0)),
+                   Skewness = round(skewness(Value), 1),
+                   .groups = "drop")
+
+knitr::kable(overview, digits = 3, format.args = list(decimal.mark = ".", big.mark = ","))
+```
+
+The table shows two patterns that hold for all behavior variables:
+
+- **Many zeros:** For Informational (78%), PageValues (78%), Administrative (46%), BounceRates (45%) and SpecialDay (90%), a large part of the values is exactly zero. For these variables the question "zero or not?" is often already informative.
+- **Strong right skew:** All variables have positive skewness (1.9 to 7.5), and the mean is clearly above the median. There are a few sessions with very high values. Therefore we use log scales and value ranges instead of means below.
+
+```{r, fig.width = 9, fig.height = 6}
+# Histograms of all count, duration and value variables on a log(x+1) scale
+zero_share <- new_df %>%
+  dplyr::select(dplyr::all_of(num_vars[1:6]), PageValues) %>%
+  tidyr::pivot_longer(dplyr::everything(), names_to = "Variable", values_to = "Value") %>%
+  dplyr::group_by(Variable) %>%
+  dplyr::mutate(Title = paste0(Variable, " (", pct(mean(Value == 0), 1), " zeros)")) %>%
+  dplyr::ungroup()
+
+ggplot(zero_share, aes(x = Value)) +
+  geom_histogram(bins = 40, fill = main_color) +
+  facet_wrap(~ Title, scales = "free", ncol = 3) +
+  scale_x_continuous(trans = "log1p", breaks = c(0, 1, 10, 100, 1000)) +
+  scale_y_continuous(labels = num) +
+  labs(title = "Distribution of page counts, durations and PageValues",
+       subtitle = "x-axis on log(x+1) scale; the leftmost bar is the zeros",
+       x = "Value", y = "Number of sessions")
+```
+
+For all variables except ProductRelated and ProductRelated_Min, the bar at zero is the highest. For product pages almost all sessions have values greater than zero, and on the log scale the distribution resembles a bell curve.
+
+### Target variable: Revenue
+
+```{r}
+table(new_df$Purchase)
+prop.table(table(new_df$Purchase))
+```
+
+```{r}
+share_plot(new_df, "Purchase", "Distribution of the target variable Revenue")
+```
+
+84.4% of the sessions end without a purchase, 15.6% with a purchase. The dataset is imbalanced; therefore the following charts show shares and purchase rates instead of absolute numbers. A later model that predicts "no purchase" for every session would already reach 84% accuracy. Accuracy alone is therefore not a good performance measure.
+
+### ProductRelated_Min
+
+```{r}
+ggplot(new_df, aes(x = ProductRelated_Min)) +
+  geom_histogram(bins = 50, fill = main_color) +
+  scale_x_continuous(trans = "log1p", breaks = c(0, 1, 10, 100, 1000)) +
+  scale_y_continuous(labels = num) +
+  labs(title = "Time on product pages (log(x+1) scale)",
+       x = "Minutes", y = "Number of sessions")
+```
+
+On the log(x+1) scale the distribution resembles a bell curve with a peak at about 10 minutes. This shows that the original distribution is strongly right-skewed (log-normal). The leftmost bar stands for `r num(sum(new_df$ProductRelated_Min == 0))` sessions (`r pct(mean(new_df$ProductRelated_Min == 0))`) without any time on product pages.
+
+```{r, fig.height = 3}
+ggplot(new_df, aes(x = ProductRelated_Min)) +
+  geom_boxplot(fill = main_color) +
+  scale_x_continuous(trans = "log1p", breaks = c(0, 1, 10, 100, 1000)) +
+  labs(title = "Time on product pages (log(x+1) scale)", x = "Minutes") +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank())
+```
+
+On the log scale most outliers lie within the whiskers. The remaining outliers are sessions of several hours (the longest about 18 hours), probably tabs that were left open.
+
+### Page counts: Administrative, Informational, ProductRelated
+
+The page counts are integers with many zeros. We therefore split them into meaningful ranges and show the share of sessions per range.
+
+```{r, fig.height = 3.8}
+new_df %>%
+  dplyr::mutate(Range = group_numeric(Administrative, breaks = c(-Inf, 0, 2, 5, Inf),
+                                      names = c("0", "1-2", "3-5", "6+"))) %>%
+  share_plot("Range", "Number of administrative pages", "Pages")
+
+new_df %>%
+  dplyr::mutate(Range = group_numeric(Informational, breaks = c(-Inf, 0, 1, 2, Inf),
+                                      names = c("0", "1", "2", "3+"))) %>%
+  share_plot("Range", "Number of information pages", "Pages")
+
+new_df %>%
+  dplyr::mutate(Range = group_numeric(ProductRelated)) %>%
+  share_plot("Range", "Number of product pages (quartiles)", "Pages")
+```
+
+- **Administrative:** 46.2% of the sessions visit no account-management page, 15.1% visit six or more.
+- **Informational:** 78.4% of the sessions visit no information page; only 7.1% visit three or more.
+- **ProductRelated:** Almost every session visits product pages (only `r sum(new_df$ProductRelated == 0)` sessions without). The median is `r stats::median(new_df$ProductRelated)` pages; a quarter of the sessions visit more than `r stats::quantile(new_df$ProductRelated, 0.75)` product pages.
+
+Product pages are therefore the core of almost every session, while information and administrative pages are used by only some of the visitors.
+
+### PageValues
+
+```{r}
+mean(new_df$PageValues == 0)
+```
+
+```{r}
+new_df %>%
+  dplyr::filter(PageValues > 0) %>%
+  ggplot(aes(x = PageValues)) +
+  geom_histogram(bins = 50, fill = main_color) +
+  scale_x_log10() +
+  labs(title = "Distribution of PageValues (only sessions with PageValues > 0)",
+       x = "PageValues (log scale)", y = "Number of sessions")
+```
+
+For 77.6% of the sessions PageValues is zero. For the remaining sessions the distribution is right-skewed, with a median of about 17.
+
+### ExitRates and BounceRates
+
+```{r}
+ggplot(new_df, aes(x = ExitRates)) +
+  geom_histogram(bins = 50, fill = main_color) +
+  scale_y_continuous(labels = num) +
+  labs(title = "Distribution of ExitRates",
+       x = "Exit rate", y = "Number of sessions")
+```
+
+ExitRates is right-skewed with a median of about 0.025. At 0.20 (the maximum) there is a separate cluster of 585 sessions. These are mostly one-page sessions that were abandoned immediately.
+
+```{r}
+ggplot(new_df, aes(x = BounceRates)) +
+  geom_histogram(bins = 50, fill = main_color) +
+  scale_y_continuous(labels = num) +
+  labs(title = "Distribution of BounceRates",
+       x = "Bounce rate", y = "Number of sessions")
+```
+
+For BounceRates the pattern is even more extreme: 45.2% of the sessions have a bounce rate of exactly 0, and for the rest the median is only about 0.014. Here too there is a cluster of 575 sessions at the maximum of 0.20, i.e. the same one-page sessions as for ExitRates.
+
+### Categorical variables
+
+#### Months: In which months is traffic highest?
+
+```{r}
+share_plot(new_df, "Month", "Sessions per month", "Month")
+```
+
+The strongest months are May (27.3%, 3,329 sessions) and November (24.4%, 2,982 sessions). January and April are missing entirely, and February (181) and June (285) have very few sessions. This is a limitation of the data collection; months with few sessions should be interpreted with caution.
+
+#### Visitor type: Are most visitors new or returning?
+
+```{r}
+share_plot(new_df, "VisitorGroup", "Sessions by visitor type")
+```
+
+85.5% of the visitors are returning, 13.9% are new. The "Other" group is very small (81 sessions, 0.7%).
+
+#### Weekend / weekday
+
+```{r}
+share_plot(new_df, "DayType", "Sessions on weekends and weekdays")
+```
+
+76.6% of the sessions take place on weekdays, 23.4% on weekends. With traffic spread evenly over the days, the weekend share would be about 29% (2/7); daily traffic is therefore lower on weekends.
+
+#### SpecialDay
+
+```{r}
+share_plot(new_df, "SpecialDay", "Sessions by closeness to a special day", "SpecialDay")
+```
+
+89.8% of the sessions are not close to a special day (SpecialDay = 0). The values 0.2 to 1.0 each make up only 1.3–2.9% of the sessions. SpecialDay is therefore almost always zero.
+
+#### Technical variables: operating system, browser, region, traffic source
+
+These four variables are category codes (the numbers have no order). The bars are sorted by frequency.
+
+```{r, fig.height = 4}
+share_plot(new_df, "OperatingSystems", "Sessions by operating system (code)", "Operating system", sort_bars = TRUE)
+share_plot(new_df, "Browser", "Sessions by browser (code)", "Browser", sort_bars = TRUE)
+share_plot(new_df, "Region", "Sessions by region (code)", "Region", sort_bars = TRUE)
+```
+
+```{r, fig.width = 10, fig.height = 4}
+share_plot(new_df, "TrafficType", "Sessions by traffic source (code)", "TrafficType", sort_bars = TRUE)
+```
+
+```{r}
+# Number of codes and how many of them have fewer than 100 sessions
+tibble::tibble(
+  Variable = c("OperatingSystems", "Browser", "Region", "TrafficType"),
+  Categories = sapply(new_df[Variable], dplyr::n_distinct),
+  `Under 100 sessions` = sapply(new_df[Variable], function(x) sum(table(x) < 100))
+) %>%
+  knitr::kable()
+```
+
+- **Operating system:** Three codes (2, 1 and 3) cover over 90% of the sessions; four of the eight codes have fewer than 100 sessions.
+- **Browser:** Browser 2 alone has almost two thirds of the sessions; five of the 13 codes are very rare.
+- **Region:** Region 1 is by far the largest; all nine regions have at least 100 sessions.
+- **TrafficType:** Traffic sources 2, 1, 3 and 4 are the most frequent; nine of the 20 sources have fewer than 100 sessions.
+
+Rare codes do not give reliable purchase rates. For the bivariate analysis we therefore merge all codes with fewer than 100 sessions into "Other".
+
+## Bivariate analysis
+
+In the bivariate analysis we look at how each variable is related to the purchase. For categorical variables and value ranges we always show the **purchase rate** (share of sessions with a purchase) compared with the overall rate of 15.6%.
+
+### Month x Revenue
+
+```{r}
+purchase_rate_plot(new_df, "Month", "Purchase rate by month", "Month")
+purchase_rate_tab(new_df, "Month")
+```
+
+The purchase rate is highest in November (25.5%), followed by October (20.9%) and September (19.2%). In February it is almost zero (1.7%), but there are only 181 sessions in February. May has the most sessions but a below-average purchase rate.
+
+### Weekend x Revenue
+
+```{r, fig.width = 6}
+purchase_rate_plot(new_df, "DayType", "Purchase rate: weekday and weekend")
+purchase_rate_tab(new_df, "DayType")
+```
+
+Sessions on weekends have a slightly higher purchase rate (17.5% versus 15.1%). The difference is small; whether it is significant we check below with Fisher's test.
+
+### SpecialDay x Revenue
+
+```{r}
+purchase_rate_plot(new_df, "SpecialDay", "Purchase rate by closeness to a special day", "SpecialDay")
+purchase_rate_tab(new_df, "SpecialDay")
+```
+
+Contrary to expectation, the purchase rate for sessions close to a special day is lower (3–8%); for sessions not close to a special day it is 16.7%. SpecialDay is greater than zero only in February and May. Even within these two months the rate is lower for sessions close to a special day (6.2% versus 12.9%); the difference is therefore not only a month effect.
+
+### VisitorType x Revenue
+
+```{r, fig.width = 6}
+purchase_rate_plot(new_df, "VisitorGroup", "Purchase rate by visitor type")
+purchase_rate_tab(new_df, "VisitorGroup")
+```
+
+New visitors have a higher purchase rate (24.9%) than returning visitors (14.1%). This is surprising at first glance; it should be checked for each month separately (Simpson's paradox check).
+
+### Technical variables x Revenue
+
+Codes with fewer than 100 sessions are merged into "Other". The bars are sorted by purchase rate.
+
+```{r, fig.height = 4}
+purchase_rate_plot(new_df, "OS_grp", "Purchase rate by operating system", "Operating system", sort_bars = TRUE)
+purchase_rate_plot(new_df, "Browser_grp", "Purchase rate by browser", "Browser", sort_bars = TRUE)
+purchase_rate_plot(new_df, "Region_grp", "Purchase rate by region", "Region", sort_bars = TRUE)
+```
+
+```{r, fig.width = 10, fig.height = 4.5}
+purchase_rate_plot(new_df, "Traffic_grp", "Purchase rate by traffic source", "TrafficType", sort_bars = TRUE)
+```
+
+```{r}
+purchase_rate_tab(new_df, "Traffic_grp")
+```
+
+- **TrafficType** has the clearest relationship: the purchase rate ranges from about 6% (source 13) to about 28% (source 8). The traffic source (e.g. advertising, search engine, direct access) therefore says something about the intention with which visitors arrive.
+- **Operating system:** Operating system 3 has a clearly lower purchase rate (10.6%) than operating system 2 (17.7%).
+- **Browser:** The purchase rates are mostly close to the average; only browser 3 stands out as low (4.8%, but only 105 sessions).
+- **Region:** The purchase rates of all regions are close together (about 13–17%); the region is hardly related to the purchase.
+
+Whether these differences could be due to chance is checked below with chi-squared tests.
+
+### Numeric variables x Revenue
+
+#### PageValues
+
+```{r}
+purchase_rate_group_plot(new_df, "PageValues", "Purchase rate by PageValues",
+                         "PageValues (0 and quartiles of the values > 0)")
+```
+
+One of the strongest results: only 3.9% of the sessions with PageValues = 0 end in a purchase. For PageValues > 0 the purchase rate rises with every quartile, from 36.3% to 78.0%. The higher the value of the visited pages, the more likely a purchase.
+
+```{r}
+new_df %>%
+  dplyr::filter(PageValues > 0) %>%
+  ggplot(aes(x = Purchase, y = PageValues, fill = Purchase)) +
+  geom_boxplot() +
+  scale_fill_manual(values = purchase_colors) +
+  scale_y_log10() +
+  labs(title = "PageValues by purchase (only sessions with PageValues > 0)",
+       x = NULL, y = "PageValues (log scale)") +
+  theme(legend.position = "none")
+```
+
+Even among the sessions with PageValues > 0, buyers have higher values (median about 23 versus 10).
+
+#### ExitRates
+
+```{r}
+purchase_rate_group_plot(new_df, "ExitRates", "Purchase rate by ExitRates", "ExitRates (quartiles)")
+```
+
+The higher the exit rate, the lower the purchase rate: in the lowest quarter 26.7% of the sessions buy, in the highest only 3.1%.
+
+```{r}
+ggplot(new_df, aes(x = ExitRates, fill = Purchase)) +
+  geom_density(alpha = 0.6) +
+  scale_fill_manual(values = purchase_colors) +
+  labs(title = "Distribution of ExitRates by purchase",
+       x = "Exit rate", y = "Density", fill = NULL)
+```
+
+The exit rates of buyers are concentrated at low values. The curve of non-buyers is spread further to the right, and the cluster at 0.20 occurs almost only for them. Note: since the area under each curve is 1, both groups appear equally large.
+
+#### BounceRates
+
+```{r}
+purchase_rate_group_plot(new_df, "BounceRates", "Purchase rate by BounceRates",
+                         "BounceRates (0 and quartiles of the values > 0)")
+```
+
+Sessions with a very low but positive bounce rate have the highest purchase rate (23.6%); with increasing bounce rate it falls to 2.5%. Sessions with BounceRates = 0 are slightly above average at 18.8%.
+
+#### ProductRelated_Min
+
+```{r}
+purchase_rate_group_plot(new_df, "ProductRelated_Min", "Purchase rate by time on product pages",
+                         "Minutes on product pages (quartiles)")
+```
+
+The purchase rate rises with time on product pages: 4.8% in the shortest quarter, 23.8% in the longest. The biggest jump is between the first and the second quarter; after that the increase levels off.
+
+```{r}
+ggplot(new_df, aes(x = Purchase, y = ProductRelated_Min, fill = Purchase)) +
+  geom_boxplot() +
+  scale_fill_manual(values = purchase_colors) +
+  scale_y_continuous(trans = "log1p", breaks = c(0, 1, 10, 100, 1000)) +
+  labs(title = "Time on product pages by purchase",
+       x = NULL, y = "Minutes (log scale)") +
+  theme(legend.position = "none")
+```
+
+Sessions with a purchase spend clearly more time on product pages (median about 18.5 versus 8.8 minutes).
+
+```{r}
+ggplot(new_df, aes(x = ProductRelated_Min, fill = Purchase)) +
+  geom_density(alpha = 0.6) +
+  scale_fill_manual(values = purchase_colors) +
+  scale_x_continuous(trans = "log1p", breaks = c(0, 1, 10, 100, 1000)) +
+  labs(title = "Distribution of time on product pages by purchase",
+       x = "Minutes (log scale)", y = "Density", fill = NULL)
+```
+
+The curve of buyers is shifted to the right, so their sessions are longer. However, the two curves overlap strongly; duration alone is not enough to tell buyers apart.
+
+#### Product pages vs. time on product pages
+
+```{r}
+new_df %>%
+  dplyr::arrange(Revenue) %>%          # draw buyers last so that they are visible
+  ggplot(aes(x = ProductRelated, y = ProductRelated_Min, color = Purchase)) +
+  geom_point(alpha = 0.4) +
+  scale_color_manual(values = purchase_colors) +
+  coord_cartesian(xlim = c(0, 200), ylim = c(0, 150)) +
+  labs(title = "Number of product pages and time on product pages",
+       x = "Number of product pages", y = "Minutes", color = NULL)
+```
+
+With the number of product pages the duration also rises. Buyers are more likely in the upper right, i.e. among those who view many pages and stay long.
+
+#### Administrative and Administrative_Min
+
+```{r}
+purchase_rate_group_plot(new_df, "Administrative", "Purchase rate by number of administrative pages",
+                         "Number of administrative pages",
+                         breaks = c(-Inf, 0, 2, 5, Inf), names = c("0", "1-2", "3-5", "6+"))
+```
+
+Sessions without an administrative page have a purchase rate of only 9.1%. From one visited page on, the rate doubles to about 20%, and with six or more pages it is 24.6%. Whoever logs into their account or visits account pages is apparently closer to buying.
+
+```{r}
+new_df %>%
+  dplyr::group_by(Purchase) %>%
+  dplyr::summarise(Median_pages = stats::median(Administrative),
+                   Median_minutes = stats::median(Administrative_Min))
+```
+
+The duration shows the same picture: the median of buyers is about 0.9 minutes, that of non-buyers 0. Since count and duration carry the same information, one of the two is enough in a presentation.
+
+#### Informational and Informational_Min
+
+```{r}
+purchase_rate_group_plot(new_df, "Informational", "Purchase rate by number of information pages",
+                         "Number of information pages",
+                         breaks = c(-Inf, 0, 1, 2, Inf), names = c("0", "1", "2", "3+"))
+```
+
+Sessions without an information page have a purchase rate of 13.5%, sessions with at least one information page 21–26%. Whether more than one page is visited makes only a small difference.
+
+```{r}
+new_df %>%
+  dplyr::filter(Informational_Min > 0) %>%
+  ggplot(aes(x = Purchase, y = Informational_Min, fill = Purchase)) +
+  geom_boxplot() +
+  scale_fill_manual(values = purchase_colors) +
+  coord_cartesian(ylim = c(0, 6)) +
+  labs(title = "Time on information pages by purchase (only sessions with > 0 minutes)",
+       x = NULL, y = "Minutes (zoomed to 0-6)") +
+  theme(legend.position = "none")
+```
+
+Among the sessions with information pages the difference in duration is small (median 1.5 versus 1.2 minutes). What matters is therefore less the duration than whether these pages are visited at all.
+
+## Correlation
+
+### Selection of the numeric variables
+
+```{r}
+num_df <- new_df %>%
+  dplyr::select(Administrative, Administrative_Min,
+                Informational, Informational_Min,
+                ProductRelated, ProductRelated_Min,
+                BounceRates, ExitRates, PageValues, SpecialDay)
+```
+
+```{r}
+num_df$Revenue <- as.numeric(new_df$Revenue)
+```
+
+The category codes (OperatingSystems, Browser, Region, TrafficType) were not included in the correlation. Revenue was added as 0/1 to see the relationship with the purchase.
+
+### Pearson correlation
+
+```{r}
+cor_matrix <- stats::cor(num_df)
+round(cor_matrix, 1)
+```
+
+```{r, fig.width = 8, fig.height = 6}
+ggcorrplot::ggcorrplot(cor_matrix, type = "full", lab = TRUE, lab_size = 3) +
+  labs(title = "Correlation matrix (Pearson)")
+```
+
+The strongest relationships exist between variables that measure the same behavior from different angles: BounceRates–ExitRates (0.90) and ProductRelated–ProductRelated_Min (0.86). The strongest relationship with Revenue is PageValues (0.49); the other variables are only weakly linearly related to the purchase (|r| ≤ 0.20). SpecialDay is slightly negatively correlated with the purchase (-0.08).
+
+### Anscombe check
+
+```{r}
+ggplot(new_df, aes(x = BounceRates, y = ExitRates)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "BounceRates and ExitRates",
+       x = "Bounce rate", y = "Exit rate")
+```
+
+```{r}
+stats::cor(new_df$BounceRates, new_df$ExitRates)
+
+new_df %>%
+  dplyr::filter(!(BounceRates == 0.2 & ExitRates == 0.2)) %>%
+  dplyr::summarise(Correlation = stats::cor(BounceRates, ExitRates))
+```
+
+Almost all points lie above the diagonal (ExitRates ≥ BounceRates): a bounce is a special case of an exit. The one-page sessions at (0.2, 0.2) pull the correlation up. Without these sessions the correlation drops from 0.90 to 0.75, but the relationship remains strong.
+
+```{r}
+ggplot(new_df, aes(x = ProductRelated, y = ProductRelated_Min)) +
+  geom_point(alpha = 0.2) +
+  scale_x_continuous(trans = "log1p", breaks = c(0, 1, 10, 100, 1000)) +
+  scale_y_continuous(trans = "log1p", breaks = c(0, 1, 10, 100, 1000)) +
+  labs(title = "Product pages and time on product pages (log scale)",
+       x = "Number of product pages", y = "Minutes")
+```
+
+On the log scale the relationship is even across the whole data range; the outliers follow the main trend. The Spearman value is similar (0.88), so the correlation of 0.86 is not caused by outliers.
+
+### Spearman correlation
+
+```{r, fig.width = 8, fig.height = 6}
+cor_spearman <- stats::cor(num_df, method = "spearman")
+
+ggcorrplot::ggcorrplot(cor_spearman, type = "full", lab = TRUE, lab_size = 3) +
+  labs(title = "Correlation matrix (Spearman)")
+```
+
+Spearman confirms the overall picture. The relationship PageValues–Revenue is stronger with Spearman (0.63), because the cluster at zero pulls the Pearson value down. The page count–duration pairs are also clearly stronger with Spearman (Administrative 0.94, Informational 0.95).
+
+```{r, fig.width = 8, fig.height = 6}
+cor_diff <- cor_spearman - cor_matrix
+
+ggcorrplot::ggcorrplot(cor_diff, type = "full", lab = TRUE, lab_size = 3) +
+  labs(title = "Spearman minus Pearson")
+```
+
+The largest increases appear for the page count–duration pairs (+0.33/+0.34) and in the PageValues row (+0.25 to +0.31). Since these variables contain many zeros and are skewed, Pearson underestimates the relationships. The only clear decrease concerns BounceRates–ExitRates (-0.31): part of this relationship comes from the cluster at (0.2, 0.2).
+
+## Hypothesis tests
+
+### t-tests and Wilcoxon tests
+
+The t-test compares means. Because our variables are strongly skewed and have many outliers, we add the **Wilcoxon rank-sum test** (Mann-Whitney U test) to every t-test. It does not compare the means but checks whether the values of one group tend to be larger than those of the other, and it is insensitive to outliers.
+
+#### PageValues: buyers vs. non-buyers
+
+```{r}
+stats::t.test(PageValues ~ Revenue, data = new_df)
+stats::wilcox.test(PageValues ~ Revenue, data = new_df)
+
+new_df %>%
+  dplyr::group_by(Purchase) %>%
+  dplyr::summarise(Mean = mean(PageValues),
+                   Median = stats::median(PageValues))
+```
+
+**H₀:** Buyers and non-buyers have the same mean PageValues.
+
+p < 2.2e-16 → H₀ is rejected. The mean of buyers is 27.3, that of non-buyers 2.0 (median 16.8 versus 0). The Wilcoxon test gives the same result (p < 2.2e-16). The difference is both significant and very large.
+
+#### ExitRates: buyers vs. non-buyers
+
+```{r}
+stats::t.test(ExitRates ~ Revenue, data = new_df)
+stats::wilcox.test(ExitRates ~ Revenue, data = new_df)
+
+new_df %>%
+  dplyr::group_by(Purchase) %>%
+  dplyr::summarise(Mean = mean(ExitRates),
+                   Median = stats::median(ExitRates))
+```
+
+**H₀:** Buyers and non-buyers have the same mean exit rate.
+
+p < 2.2e-16 → H₀ is rejected (in both tests). Mean 0.020 versus 0.046: the exit rate of non-buyers is more than twice as high.
+
+#### ProductRelated_Min: buyers vs. non-buyers
+
+```{r}
+stats::t.test(ProductRelated_Min ~ Revenue, data = new_df)
+stats::wilcox.test(ProductRelated_Min ~ Revenue, data = new_df)
+
+new_df %>%
+  dplyr::group_by(Purchase) %>%
+  dplyr::summarise(Mean = mean(ProductRelated_Min),
+                   Median = stats::median(ProductRelated_Min))
+```
+
+**H₀:** Buyers and non-buyers spend the same amount of time on product pages on average.
+
+p < 2.2e-16 → H₀ is rejected (in both tests). Buyers spend 31.3 minutes on average, non-buyers 18.0 minutes (median 18.5 versus 8.8).
+
+#### ProductRelated_Min: weekend vs. weekday
+
+```{r}
+stats::t.test(ProductRelated_Min ~ Weekend, data = new_df)
+stats::wilcox.test(ProductRelated_Min ~ Weekend, data = new_df)
+
+new_df %>%
+  dplyr::group_by(DayType) %>%
+  dplyr::summarise(Mean = mean(ProductRelated_Min),
+                   Median = stats::median(ProductRelated_Min))
+```
+
+**H₀:** Sessions on weekends and on weekdays spend the same amount of time on product pages on average.
+
+t-test: p ≈ 0.59 → H₀ cannot be rejected. The means are almost equal (20.4 versus 20.0 minutes).
+
+The Wilcoxon test, however, is barely significant (p ≈ 0.018): the median on weekends is slightly higher (10.9 versus 10.0 minutes). The two tests contradict each other because the means are strongly influenced by a few very long sessions, which hide the small difference in the middle of the distribution. In practice, a difference of just under one minute is insignificant: weekend visitors do not spend noticeably more time on product pages.
+
+### Fisher's test
+
+#### Weekend x Revenue
+
+```{r}
+weekend_table <- table(new_df$DayType, new_df$Purchase)
+weekend_table
+
+stats::fisher.test(weekend_table)
+```
+
+**H₀:** Sessions on weekends and on weekdays have the same purchase rate.
+
+p ≈ 0.002 → H₀ is rejected. The difference is small, though: 17.5% versus 15.1% (2.4 percentage points). With a large sample even a small difference becomes significant; the practical relevance is limited.
+
+### Chi-squared test
+
+#### VisitorType x Revenue
+
+```{r}
+visitor_table <- table(new_df$VisitorGroup, new_df$Purchase)
+visitor_table
+stats::chisq.test(visitor_table)
+```
+
+**H₀:** The purchase rate does not differ between the visitor types.
+
+p < 2.2e-16 → H₀ is rejected. New visitors 24.9%, returning 14.1%, "Other" 19.8% (only 81 sessions).
+
+#### Month x Revenue
+
+```{r}
+month_table <- table(new_df$Month, new_df$Purchase)
+month_table
+stats::chisq.test(month_table)
+```
+
+**H₀:** The purchase rate does not differ between the months.
+
+p < 2.2e-16 → H₀ is rejected. The highest rate is in November (25.5%), the lowest in February (1.7%). The chi-squared test only shows that there is a difference somewhere between the months; which months differ we read from the rate table in the section "Month x Revenue".
+
+#### Technical variables x Revenue
+
+For the four category codes we use the merged variants (codes with fewer than 100 sessions → "Other"), so that every cell has enough observations.
+
+```{r}
+tech_vars <- c(OperatingSystem = "OS_grp", Browser = "Browser_grp",
+               Region = "Region_grp", TrafficType = "Traffic_grp")
+
+tibble::tibble(
+  Variable = names(tech_vars),
+  Categories = sapply(tech_vars, function(v) nlevels(new_df[[v]])),
+  Chi_squared = sapply(tech_vars, function(v) unname(stats::chisq.test(table(new_df[[v]], new_df$Purchase))$statistic)),
+  p_value = sapply(tech_vars, function(v) stats::chisq.test(table(new_df[[v]], new_df$Purchase))$p.value)
+) %>%
+  dplyr::mutate(Chi_squared = round(Chi_squared, 1),
+                p_value = format.pval(p_value, digits = 2)) %>%
+  knitr::kable()
+```
+
+**H₀:** The purchase rate does not differ between the categories of the respective variable.
+
+- **TrafficType** (p < 2e-16) and **operating system** (p ≈ 5e-15): H₀ is rejected. The traffic source has the largest chi-squared value and is therefore the most important of the four technical variables.
+- **Browser** (p ≈ 0.004): H₀ is rejected, but the relationship is weak and is mainly due to the small browser 3.
+- **Region** (p ≈ 0.29): H₀ cannot be rejected. The region is not related to the purchase.
+
+## Stratified analysis (Simpson's paradox check)
+
+### Do new visitors buy more often in every month?
+
+```{r}
+month_visitor <- new_df %>%
+  dplyr::group_by(Month, VisitorGroup) %>%
+  dplyr::summarise(Sessions = dplyr::n(),
+                   Purchase_rate = mean(Revenue),
+                   .groups = "drop")
+
+month_visitor
+```
+
+```{r, fig.width = 9}
+month_visitor %>%
+  dplyr::filter(VisitorGroup != "Other") %>%
+  ggplot(aes(x = Month, y = Purchase_rate, fill = VisitorGroup)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = pct(Purchase_rate, 1)), position = position_dodge(width = 0.9),
+            vjust = -0.3, size = 2.8) +
+  scale_fill_manual(values = c("New" = "#d95f02", "Returning" = "#7570b3")) +
+  scale_y_continuous(labels = function(x) pct(x, 1), expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Purchase rate by month and visitor type",
+       x = "Month", y = "Purchase rate", fill = NULL)
+```
+
+New visitors have a higher purchase rate than returning visitors in every month except February, especially in May (27.6% versus 9.2%). In February there is only one session of a new visitor, so the exception is not meaningful. The effect of new visitors is not a month effect but robust.
+
+### Does the weekend effect depend on the visitor type?
+
+```{r}
+weekend_visitor <- new_df %>%
+  dplyr::group_by(VisitorGroup, DayType) %>%
+  dplyr::summarise(Sessions = dplyr::n(),
+                   Purchase_rate = mean(Revenue),
+                   .groups = "drop")
+
+weekend_visitor
+```
+
+```{r}
+weekend_visitor %>%
+  dplyr::filter(VisitorGroup != "Other") %>%
+  ggplot(aes(x = DayType, y = Purchase_rate, fill = DayType)) +
+  geom_col() +
+  geom_text(aes(label = pct(Purchase_rate)), vjust = -0.3, size = 3.3) +
+  facet_wrap(~ VisitorGroup) +
+  scale_fill_manual(values = c("Weekday" = "grey60", "Weekend" = main_color)) +
+  scale_y_continuous(labels = function(x) pct(x, 1), expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Weekend effect by visitor type",
+       x = NULL, y = "Purchase rate") +
+  theme(legend.position = "none")
+```
+
+The weekend effect depends on the visitor type: for returning visitors the purchase rate is higher on weekends (16.6% versus 13.4%), whereas for new visitors it is lower (21.9% versus 26.1%).
+
+```{r}
+new_df %>%
+  dplyr::group_by(DayType) %>%
+  dplyr::summarise(Share_new_visitors = pct(mean(VisitorGroup == "New")))
+```
+
+On weekends the share of new visitors is higher (16.8% versus 13.0%). Part of the overall weekend effect therefore arises from the different composition of visitors. Since the effect reverses for new visitors, this is a partial Simpson's paradox.
+
+**Conclusion:** The effect of new visitors is robust. The weekend effect, however, should not be interpreted in isolation; the significant result of Fisher's test does not explain the cause of the difference.
+
+## Summary
+
+- **Imbalanced target variable:** Only 15.6% of the sessions end with a purchase.
+- **Distributions:** Almost all behavior variables are strongly right-skewed and contain many zeros (e.g. PageValues 78%, Informational 78%, Administrative 46%). Means are therefore not very informative; medians, value ranges and nonparametric tests are better suited.
+- **PageValues is the strongest factor:** With PageValues = 0, 3.9% buy; with PageValues > 0 the purchase rate rises per quartile from 36% to 78%.
+- **Behavior:** Buyers have lower exit and bounce rates (purchase rate in the lowest ExitRates quarter 26.7%, in the highest 3.1%) and spend more time on product pages. Even visiting a single administrative or information page goes along with a clearly higher purchase rate (9.1% → about 20% and 13.5% → about 22%, respectively).
+- **Season and visitor type:** The purchase rate is highest in November. New visitors buy more often than returning visitors, and this effect persists in every month.
+- **Technical variables:** The traffic source (TrafficType) is clearly related to the purchase (about 6% to 28%), the operating system moderately, the browser only weakly; the region not at all.
+- **Weekend:** The weekend effect is small and depends on the visitor type (partial Simpson's paradox).
+
+**Limitations:** January and April are missing, February and June contain only a few sessions. For rare categories (e.g. single browser or TrafficType codes) purchase rates are based on few sessions. All results describe associations, not causes. PageValues is partly calculated from purchase behavior and could lead to data leakage in a later prediction model.

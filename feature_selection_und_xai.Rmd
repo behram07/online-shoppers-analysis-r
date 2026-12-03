@@ -1,0 +1,833 @@
+---
+title: "Feature Selection & XAI: Online Shoppers Purchasing Intention"
+output:
+  html_notebook:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+editor_options:
+  chunk_output_type: inline
+---
+
+# 1. Introduction & Objective
+
+In this notebook we apply the **feature selection** workflow to the **Online Shoppers Purchasing Intention** dataset. The goal is to predict whether a website session ends in a purchase (`Revenue = purchase`) or not (`no_purchase`).
+
+Feature selection pursues three main goals:
+
+1. **Reduce overfitting:** remove irrelevant features (noise).
+2. **Improve interpretability:** leaner models with a clear focus on real signals.
+3. **Efficiency:** shorter training and inference times.
+
+We compare three methodological approaches:
+
+- **Filter approach:** fast selection via feature importance (random forest impurity / Gini).
+- **Wrapper approach 1 (RFE):** recursive feature elimination (backward elimination).
+- **Wrapper approach 2 (greedy forward selection):** step-by-step forward construction of the feature set.
+
+Afterwards we explain the model on the selected features with **explainable AI** methods (permutation feature importance, PDP/ICE and SHAP values) to understand **how** the features influence the purchase prediction.
+
+---
+
+# 2. Load Packages & Set Up the Environment
+
+```{r setup, message=FALSE, warning=FALSE}
+# Data & data wrangling
+library(readr)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(forcats)
+
+# Machine learning & modeling
+library(caret)
+library(ranger)
+library(randomForest)
+library(e1071)
+library(kernlab)
+library(pROC)
+
+# Explainable AI (XAI)
+library(iml)        # Permutation feature importance, PDP & ICE
+library(kernelshap) # Computing Shapley values (Kernel SHAP)
+library(shapviz)    # SHAP visualizations (beeswarm, dependence, waterfall)
+
+# Visualization
+library(ggplot2)
+library(RColorBrewer)
+
+# Reproducibility
+set.seed(42)
+
+# Set global ggplot2 theme
+theme_set(theme_minimal(base_size = 13))
+my_palette <- brewer.pal(8, "Set2")
+```
+
+### Parallel processing (cross-platform)
+
+```{r parallel-setup}
+library(parallel)
+library(doParallel)
+
+cores <- max(1, detectCores() - 1)
+cl <- makeCluster(cores)
+registerDoParallel(cl)
+
+cat("Parallel backend active with", cores, "cores.\n")
+```
+
+---
+
+# 3. Data Preparation (Online Shoppers)
+
+The data preparation corresponds to our prediction notebook (`prediction_shoppers.Rmd`):
+
+- Remove duplicates
+- Convert durations from seconds to minutes
+- Encode categorical variables as factors, merge rare levels (< 100 sessions) into `Other`
+- Target variable: `purchase` vs. `no_purchase`
+
+In contrast to the penguins example we need **no synthetic noise variables**: after dummy encoding the categorical variables (`Month`, `Region`, `TrafficType`, ...) there are already about 50 features, many of which probably carry hardly any information.
+
+```{r data-prep, message=FALSE}
+# 1. Read data & remove duplicates
+df_raw <- readr::read_csv("data/online_shoppers_intention.csv", show_col_types = FALSE)
+
+df <- df_raw %>%
+  dplyr::distinct()
+
+cat("Removed duplicates:", nrow(df_raw) - nrow(df), "\n")
+
+# 2. Duration in minutes
+df <- df %>%
+  dplyr::mutate(
+    Administrative_Min = Administrative_Duration / 60,
+    Informational_Min  = Informational_Duration / 60,
+    ProductRelated_Min = ProductRelated_Duration / 60
+  ) %>%
+  dplyr::select(-Administrative_Duration, -Informational_Duration, -ProductRelated_Duration)
+
+# 3. Factors & merge rare categories
+df <- df %>%
+  dplyr::mutate(across(c(OperatingSystems, Browser, Region, TrafficType, Month, VisitorType), factor)) %>%
+  dplyr::mutate(across(c(TrafficType, Browser, OperatingSystems),
+                ~ forcats::fct_lump_min(.x, min = 100, other_level = "Other"))) %>%
+  dplyr::mutate(Weekend = as.integer(Weekend))
+
+# 4. Define the binary target variable
+# caret expects valid R variable names as factor levels
+target_vector <- factor(
+  ifelse(df$Revenue, "purchase", "no_purchase"),
+  levels = c("purchase", "no_purchase")
+)
+
+# 5. Dummy encoding for factors
+predictor_base <- df %>% dplyr::select(-Revenue)
+dummies <- dummyVars(~ ., data = predictor_base, fullRank = TRUE)
+numeric_base <- as.data.frame(predict(dummies, newdata = predictor_base))
+
+# Assemble the full dataset
+full_data <- numeric_base
+full_data$target <- target_vector
+
+cat(sprintf("Dataset prepared: %d observations with %d features.\n",
+            nrow(full_data), ncol(full_data) - 1))
+prop.table(table(full_data$target))
+```
+
+> **Note:** The classes are imbalanced (about 16% purchases). We therefore use **ROC/AUC** throughout instead of accuracy: a model that always predicts `no_purchase` would already have about 84% accuracy, but an AUC of 0.5.
+
+### Train-test split (80 / 20)
+
+We use the same split as in the prediction notebook (80/20, `set.seed(42)`).
+
+```{r data-split}
+set.seed(42)
+train_idx <- createDataPartition(full_data$target, p = 0.80, list = FALSE)
+
+train_set <- full_data[train_idx, ]
+test_set  <- full_data[-train_idx, ]
+
+table(Train = train_set$target)
+table(Test = test_set$target)
+```
+
+```{r auc-helper}
+# Helper function: test AUC for the class "purchase"
+test_auc_fn <- function(prob_purchase, truth = test_set$target) {
+  as.numeric(pROC::auc(pROC::roc(response = truth, predictor = prob_purchase,
+                     levels = c("no_purchase", "purchase"), direction = "<", quiet = TRUE)))
+}
+```
+
+---
+
+# 4. Baseline: Model Comparison on All Features
+
+We train several standard classifiers on the **full feature set** to establish a baseline for test AUC and runtime.
+
+Unlike in the penguins example, the features for `knn` are **standardized** (`center`, `scale`): the variables have very different scales (e.g. `ProductRelated_Min` up to over 1,000, `ExitRates` between 0 and 0.2), and kNN is based on distances.
+
+```{r baseline-models, message=FALSE, warning=FALSE}
+# 5-fold cross-validation for model tuning
+cv_control <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  allowParallel = TRUE
+)
+
+models_to_test <- c("glm", "rpart", "knn", "svmRadial", "ranger")
+
+results_list <- list()
+
+for (m in models_to_test) {
+  cat("Training model:", m, "...\n")
+
+  # Standardization only for distance-based methods
+  pre_proc <- if (m == "knn") c("center", "scale") else NULL
+
+  set.seed(42)
+  start_time <- proc.time()
+  fit <- caret::train(
+    target ~ .,
+    data = train_set,
+    method = m,
+    metric = "ROC",
+    trControl = cv_control,
+    preProcess = pre_proc,
+    tuneLength = 3
+  )
+  runtime <- (proc.time() - start_time)[["elapsed"]]
+
+  # Prediction on the test data
+  prob_preds <- predict(fit, newdata = test_set, type = "prob")
+
+  results_list[[m]] <- tibble::tibble(
+    model = m,
+    test_auc = test_auc_fn(prob_preds$purchase),
+    runtime_sec = runtime
+  )
+}
+
+baseline_df <- dplyr::bind_rows(results_list)
+baseline_df
+```
+
+### Visualize performance & runtime
+
+```{r plot-baseline, fig.width=9, fig.height=5}
+baseline_long <- baseline_df %>%
+  tidyr::pivot_longer(cols = c(test_auc, runtime_sec), names_to = "metric", values_to = "val") %>%
+  dplyr::mutate(metric = ifelse(metric == "test_auc", "Test AUC", "Runtime (seconds)"))
+
+ggplot(baseline_long, aes(x = reorder(model, val), y = val, fill = model)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  facet_wrap(~ metric, scales = "free_x") +
+  scale_fill_brewer(palette = "Set2") +
+  coord_flip() +
+  labs(
+    title = "Baseline comparison on all features",
+    subtitle = sprintf("Models trained on all %d features", ncol(train_set) - 1),
+    x = "Algorithm",
+    y = "Value"
+  )
+```
+
+---
+
+# 5. Filter Method: Random Forest Feature Importance
+
+Random forests are very well suited for a first, fast filtering step: while building the trees, it is determined how much a feature contributes to the purity of the splits (Gini impurity).
+
+### Pros and cons of random forest importance measures:
+
+- **Pros:** Extremely fast to compute (a by-product of training), captures nonlinear relationships.
+- **Cons:** Favors continuous variables with many distinct values over binary features (relevant here: the many dummy variables are binary); for collinear features (e.g. `BounceRates` and `ExitRates`) the importance is often split unevenly.
+
+```{r rf-importance, fig.width=10, fig.height=5}
+# Train a random forest with impurity measurement
+set.seed(42)
+rf_fit <- caret::train(
+  target ~ .,
+  data = train_set,
+  method = "ranger",
+  trControl = cv_control,
+  metric = "ROC",
+  importance = "impurity"
+)
+
+# Extract importance
+imp_df <- caret::varImp(rf_fit)$importance %>%
+  tibble::rownames_to_column(var = "feature") %>%
+  dplyr::rename(Importance = Overall) %>%
+  dplyr::arrange(dplyr::desc(Importance))
+
+# Visualization: top 15 features
+ggplot(head(imp_df, 15), aes(x = reorder(feature, Importance), y = Importance)) +
+  geom_col(fill = my_palette[2], width = 0.7) +
+  coord_flip() +
+  labs(
+    title = "Top 15 features by random forest importance",
+    subtitle = "Scaled to 0-100 (most important feature = 100)",
+    x = "Feature",
+    y = "Mean decrease in impurity"
+  )
+```
+
+### Re-training with the top $k$ features (elbow approach)
+
+We now select the top features from the filter step:
+
+```{r filter-retrain}
+top_k <- 6
+selected_top_k <- imp_df$feature[1:top_k]
+cat("Selected features:", paste(selected_top_k, collapse = ", "), "\n")
+
+# Reduce the model to the top features
+set.seed(42)
+fit_reduced <- caret::train(
+  target ~ .,
+  data = train_set[, c(selected_top_k, "target")],
+  method = "ranger",
+  trControl = cv_control,
+  metric = "ROC"
+)
+
+pred_top_k <- predict(fit_reduced, newdata = test_set, type = "prob")
+auc_top_k <- test_auc_fn(pred_top_k$purchase)
+
+cat(sprintf("Test AUC with all %d features: %.4f\n",
+            ncol(train_set) - 1, baseline_df$test_auc[baseline_df$model == "ranger"]))
+cat(sprintf("Test AUC with top %d features:   %.4f\n", top_k, auc_top_k))
+```
+
+---
+
+# 6. Wrapper Method 1: Recursive Feature Elimination (RFE)
+
+**RFE** is a backward selection:
+
+1. A model is trained on all features.
+2. Importances are computed.
+3. The least informative feature is removed.
+4. Repeat in a cross-validation loop for given subset sizes (`sizes`).
+
+Because of the imbalanced classes we optimize RFE for **ROC** instead of accuracy. To do this we replace the summary function of `rfFuncs` with `twoClassSummary`.
+
+```{r rfe-run, fig.width=8, fig.height=4.5}
+# RF helper functions with ROC-based evaluation
+rf_funcs_roc <- rfFuncs
+rf_funcs_roc$summary <- twoClassSummary
+
+# Define the RFE configuration
+rfe_ctrl <- rfeControl(
+  functions = rf_funcs_roc,   # Based on random forest helper functions
+  method = "cv",
+  number = 5,
+  allowParallel = TRUE,
+  verbose = FALSE
+)
+
+# Subsets to evaluate
+subsets <- c(1, 2, 4, 6, 8, 12, 16, 25, 35, ncol(train_set) - 1)
+
+set.seed(42)
+rfe_profile <- caret::rfe(
+  x = train_set %>% dplyr::select(-target),
+  y = train_set$target,
+  sizes = subsets,
+  rfeControl = rfe_ctrl,
+  metric = "ROC",
+  ntree = 200                 # Fewer trees than the default (500) to save computation time
+)
+
+# RFE result plot
+plot(rfe_profile, type = c("g", "o"), main = "RFE model performance by number of features")
+
+cat("Variables identified as optimal by the RFE procedure:\n")
+print(caret::predictors(rfe_profile))
+```
+
+---
+
+# 7. Wrapper Method 2: Greedy Forward Selection
+
+In **forward selection** we start with an empty model and iteratively add the feature that yields the largest gain in cross-validation.
+
+> **Deviation from the penguins example:** There, kNN (k = 5) was used as the model inside the forward selection. On our data kNN fails (`too many ties in knn`): especially in the first steps with only 1–2 features there are thousands of observations with identical values (e.g. `PageValues` is 0 in about 78% of the sessions, dummy variables are only 0/1). kNN then cannot determine unique neighbors. We therefore use **logistic regression** (`glm`), which handles such values without problems, trains quickly and fits our prediction notebook.
+
+```{r forward-selection, fig.width=9, fig.height=4.5}
+# As the pool we choose the most promising candidates from the RF importance
+candidate_pool <- head(imp_df$feature, 12)
+k_max <- 5  # Select up to 5 features step by step
+
+selected_features <- character(0)
+step_history <- tibble::tibble(
+  step = integer(),
+  added_feature = character(),
+  cv_auc = numeric(),
+  test_auc = numeric()
+)
+
+for (step in 1:k_max) {
+  remaining_features <- setdiff(candidate_pool, selected_features)
+  best_feature <- NULL
+  best_cv_auc <- -Inf
+
+  # Test each remaining candidate individually
+  for (candidate in remaining_features) {
+    current_trial <- c(selected_features, candidate)
+
+    set.seed(42)
+    cv_fit <- caret::train(
+      x = train_set[, current_trial, drop = FALSE],
+      y = train_set$target,
+      method = "glm",
+      family = "binomial",
+      trControl = cv_control,
+      metric = "ROC"
+    )
+
+    cv_auc <- max(cv_fit$results$ROC)
+    if (cv_auc > best_cv_auc) {
+      best_cv_auc <- cv_auc
+      best_feature <- candidate
+    }
+  }
+
+  # Add the best feature of the round
+  selected_features <- c(selected_features, best_feature)
+
+  # Evaluation on the independent test set
+  final_step_model <- caret::train(
+    x = train_set[, selected_features, drop = FALSE],
+    y = train_set$target,
+    method = "glm",
+    family = "binomial",
+    trControl = trainControl(method = "none", classProbs = TRUE)
+  )
+
+  test_preds <- predict(final_step_model, newdata = test_set[, selected_features, drop = FALSE], type = "prob")
+  current_test_auc <- test_auc_fn(test_preds$purchase)
+
+  step_history <- step_history %>%
+    tibble::add_row(
+      step = step,
+      added_feature = best_feature,
+      cv_auc = best_cv_auc,
+      test_auc = current_test_auc
+    )
+
+  cat(sprintf("Step %d: added '%s' | CV AUC: %.4f | Test AUC: %.4f\n",
+              step, best_feature, best_cv_auc, current_test_auc))
+}
+
+# Visualize the progression
+ggplot(step_history, aes(x = step)) +
+  geom_line(aes(y = cv_auc, color = "CV AUC"), linewidth = 1) +
+  geom_point(aes(y = cv_auc, color = "CV AUC"), size = 3) +
+  geom_line(aes(y = test_auc, color = "Test AUC"), linewidth = 1, linetype = "dashed") +
+  geom_point(aes(y = test_auc, color = "Test AUC"), size = 3) +
+  scale_x_continuous(breaks = 1:k_max, labels = paste0("+ ", step_history$added_feature)) +
+  scale_color_manual(values = c("CV AUC" = "#2C3E50", "Test AUC" = "#E74C3C")) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+  labs(
+    title = "Greedy forward selection (logistic regression)",
+    subtitle = "Performance progression per added feature",
+    x = "Added feature",
+    y = "AUC",
+    color = "Dataset"
+  )
+```
+
+---
+
+# 8. Explainable AI (XAI)
+
+Feature selection answered **which** features are relevant for the purchase prediction. With **explainable AI** methods we now examine **how** these features influence the model's prediction:
+
+1. **Permutation feature importance (PFI):** How much does the test AUC drop when a feature is randomly permuted? (global)
+2. **Partial dependence plots (PDP) & ICE:** How does the predicted purchase probability change along the value range of a feature? (global + per session)
+3. **SHAP values:** What contribution does each feature make to the prediction for a single session? (local + aggregated globally)
+
+### 8.1 Model for the explanation
+
+We explain a **random forest on the features selected in feature selection**. We map the dummy variables back to their original variables (e.g. `Month.Nov` → `Month`, `VisitorType.Returning_Visitor` → `VisitorType`). This way, for example, `Month` gets **one** joint explanation value instead of nine individual dummy values, which makes the interpretation much easier.
+
+The features chosen are those that appeared repeatedly in the filter (top 6), RFE (leading group) and forward selection.
+
+```{r xai-data}
+xai_features <- c(
+  "PageValues", "ExitRates", "BounceRates",
+  "ProductRelated", "ProductRelated_Min",
+  "Administrative", "Administrative_Min", "Informational_Min",
+  "Month", "VisitorType"
+)
+
+# Same rows as in the feature selection part (train_idx), but original variables instead of dummies
+xai_data <- df %>%
+  dplyr::select(dplyr::all_of(xai_features)) %>%
+  dplyr::mutate(
+    # Sort months chronologically (for readable plots)
+    Month = factor(Month, levels = c("Feb", "Mar", "May", "June", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")),
+    target = target_vector
+  )
+
+train_xai <- xai_data[train_idx, ]
+test_xai  <- xai_data[-train_idx, ]
+
+X_test_xai <- test_xai %>% dplyr::select(-target)
+```
+
+```{r xai-model}
+set.seed(42)
+rf_xai <- caret::train(
+  target ~ .,
+  data = train_xai,
+  method = "ranger",
+  metric = "ROC",
+  trControl = cv_control,
+  tuneGrid = expand.grid(
+    mtry = 2:4,
+    splitrule = "gini",
+    min.node.size = 10
+  )
+)
+
+# Prediction wrapper: returns P(purchase) (used by iml and kernelshap)
+pred_purchase <- function(model, newdata) {
+  predict(model, newdata = newdata, type = "prob")[, "purchase"]
+}
+
+auc_xai <- test_auc_fn(pred_purchase(rf_xai, X_test_xai))
+
+cat(sprintf("Test AUC random forest, all %d features (baseline): %.4f\n",
+            ncol(train_set) - 1, baseline_df$test_auc[baseline_df$model == "ranger"]))
+cat(sprintf("Test AUC random forest, %d selected features (XAI model): %.4f\n",
+            length(xai_features), auc_xai))
+```
+
+---
+
+### 8.2 Permutation Feature Importance (PFI)
+
+**How it works:**
+
+1. The test AUC of the trained model is computed.
+2. The values of a feature $j$ are randomly permuted (shuffled). This destroys the relationship between $j$ and the target variable, while all other features remain unchanged.
+3. The model predicts again, and the AUC is recomputed.
+4. The **AUC loss** quantifies the importance of feature $j$. This is repeated 10 times and averaged.
+
+```{r xai-pfi, fig.width=9, fig.height=5, message=FALSE}
+# Predictor container (y as a logical vector, TRUE = purchase)
+predictor_iml <- iml::Predictor$new(
+  model = rf_xai,
+  data = X_test_xai,
+  y = (test_xai$target == "purchase"),
+  predict.function = pred_purchase
+)
+
+# Loss function: 1 - AUC
+auc_loss <- function(actual, predicted) {
+  roc_obj <- pROC::roc(response = actual, predictor = predicted, quiet = TRUE,
+                       levels = c(FALSE, TRUE), direction = "<")
+  1 - as.numeric(pROC::auc(roc_obj))
+}
+
+set.seed(42)
+pfi <- iml::FeatureImp$new(
+  predictor_iml,
+  loss = auc_loss,
+  compare = "difference",
+  n.repetitions = 10
+)
+
+# iml sets its own axis scales, so axis titles via scale_*() instead of labs()
+plot(pfi) +
+  scale_x_continuous("AUC loss (original AUC - permuted AUC)") +
+  scale_y_discrete("Feature") +
+  theme_minimal(base_size = 13) +
+  labs(
+    title = "Permutation feature importance (test set)",
+    subtitle = "Mean AUC loss after permuting the feature (10 repetitions)"
+  )
+```
+
+> **Interpretation:** `PageValues` dominates by a wide margin: if this feature is permuted, the test AUC drops by about **0.29** (from about 0.93 to about 0.64). In second place follows `Month` (about 0.04). All other features are close to 0. This does **not** mean, however, that they are irrelevant: `ExitRates`/`BounceRates` and `ProductRelated`/`ProductRelated_Min` are strongly correlated. If only one of the two features is permuted, the other takes over the information, and both appear unimportant. PFI therefore systematically underestimates correlated features.
+
+---
+
+### 8.3 Partial Dependence Plots (PDP) & ICE
+
+**Partial dependence (PDP):** For a feature $S$, a grid of values is run through. Each grid value is artificially inserted for **all** sessions, while all other features $C$ remain unchanged. The PDP value is the mean of all predictions:
+
+$$\hat{f}_S(x_S) = \frac{1}{n} \sum_{i=1}^n \hat{f}(x_S, x_{C}^{(i)})$$
+
+**ICE (individual conditional expectation)** shows the same curve for each individual session.
+
+For PDP, ICE and SHAP we use a **random sample of 300 test sessions**, because the computation (especially for SHAP) with all about 2,400 test sessions would take very long.
+
+> **Important note:** PDP assumes that the feature under consideration is not strongly correlated with the others. In our data, e.g., `BounceRates` and `ExitRates` are strongly correlated (r ≈ 0.90), as are `ProductRelated` and `ProductRelated_Min` (r ≈ 0.86). PDP can therefore evaluate unrealistic combinations (e.g. a high exit rate at bounce rate = 0).
+
+```{r xai-subsample}
+set.seed(42)
+sub_idx <- sample(nrow(X_test_xai), 300)
+X_sub <- X_test_xai[sub_idx, ]
+y_sub <- test_xai$target[sub_idx]
+
+predictor_sub <- iml::Predictor$new(
+  model = rf_xai,
+  data = X_sub,
+  predict.function = pred_purchase
+)
+```
+
+#### 8.3.1 1D PDP with ICE curves: `PageValues` and `ExitRates`
+
+`PageValues` is extremely skewed (about 78% of the sessions have the value 0, 95% are below about 40). We therefore evaluate the grid in the range 0–100, where almost all observations lie.
+
+```{r xai-pdp-ice, fig.width=11, fig.height=5, message=FALSE}
+pdp_pv <- iml::FeatureEffect$new(
+  predictor_sub,
+  feature = "PageValues",
+  method = "pdp+ice",
+  grid.points = seq(0, 100, by = 2.5)
+)
+
+pdp_exit <- iml::FeatureEffect$new(
+  predictor_sub,
+  feature = "ExitRates",
+  method = "pdp+ice",
+  grid.size = 30
+)
+
+p1 <- plot(pdp_pv) +
+  scale_y_continuous("P(purchase)") +
+  labs(
+    title = "PDP & ICE: PageValues",
+    subtitle = "Yellow: PDP | Black: ICE (sessions)"
+  )
+
+p2 <- plot(pdp_exit) +
+  scale_y_continuous("P(purchase)") +
+  labs(
+    title = "PDP & ICE: ExitRates",
+    subtitle = "Yellow: PDP | Black: ICE (sessions)"
+  )
+
+gridExtra::grid.arrange(p1, p2, ncol = 2)
+```
+
+> **Interpretation:**
+>
+> - **`PageValues`:** At `PageValues = 0` the mean purchase probability is below 10%. Even small positive values make it rise steeply; from about **20** it reaches a plateau of about 60%. Higher values hardly change the prediction any more: for the model, what matters most is **whether** the session visited valuable pages, less how high the value is. The ICE curves are all rising but lie at very different levels: the other features shift the purchase probability up or down but do not reverse the effect.
+> - **`ExitRates`:** The mean effect (PDP) is weak: from about 22% at very low exit rates to about 15% from about 0.05. The ICE curves, however, show that the drop occurs almost only for sessions with a **high** baseline probability (upper curves); for most sessions the curve stays flat near 0. This is a hint of an **interaction** that the PDP mean hides (see 2D PDP).
+
+#### 8.3.2 PDP for a categorical feature: `Month`
+
+```{r xai-pdp-month, fig.width=9, fig.height=4.5, message=FALSE}
+pdp_month <- iml::FeatureEffect$new(
+  predictor_sub,
+  feature = "Month",
+  method = "pdp"
+)
+
+plot(pdp_month) +
+  scale_y_continuous("P(purchase)") +
+  labs(
+    title = "PDP: month",
+    subtitle = "Mean predicted purchase probability if all sessions took place in this month"
+  )
+```
+
+> **Interpretation:** **November** clearly stands out (about 22% versus about 13–17% in the other months). This fits seasonal buying behavior (e.g. Black Friday, Christmas shopping). Interesting is the comparison with the raw data: in February only about 2% of the sessions buy, but the PDP is at about 14%. The model thus attributes the low February purchase rate largely to **other features** (e.g. low `PageValues` in these sessions), not to the month itself. The PDP shows the effect of the month **with all else equal**.
+
+#### 8.3.3 2D PDP: interaction of `PageValues` and `ExitRates`
+
+```{r xai-pdp-2d, fig.width=8, fig.height=6, message=FALSE}
+pdp_2d <- iml::FeatureEffect$new(
+  predictor_sub,
+  feature = c("PageValues", "ExitRates"),
+  method = "pdp",
+  grid.points = list(
+    seq(0, 60, length.out = 20),
+    seq(0, 0.2, length.out = 20)
+  )
+)
+
+plot(pdp_2d) +
+  scale_fill_viridis_c(option = "magma", name = "P(purchase)") +
+  coord_cartesian(xlim = c(0, 60)) +
+  labs(
+    title = "2D partial dependence: PageValues and ExitRates",
+    subtitle = "Joint effect on the predicted purchase probability"
+  )
+```
+
+> **Finding:** The highest purchase probability (light yellow zone, about 70%) is at the bottom right: **high `PageValues` (> 20) and at the same time low `ExitRates` (< 0.03)**. At `PageValues = 0` (left column) the probability stays close to 0 regardless of the exit rate. The exit rate therefore only plays a role if the session visited valuable pages at all. Exactly this **interaction** was hinted at in the ICE curves of `ExitRates`.
+
+---
+
+### 8.4 SHAP (SHapley Additive exPlanations)
+
+While PFI only indicates **how important** a feature is, SHAP additionally provides:
+
+- **Direction:** Does a feature increase or decrease the purchase probability?
+- **Magnitude:** By how much does the feature change the prediction?
+- **Locality:** An explanation for each individual session.
+
+For every session additivity holds: **baseline + sum of all SHAP values = model prediction**. The baseline is the mean prediction on the background data (50 random training sessions).
+
+#### 8.4.1 Computing the Shapley values with `kernelshap`
+
+> **Computation time:** This step takes about 5 minutes. The effort grows with (number of explained sessions) × (size of the background data). We therefore use 300 test sessions and 50 background sessions.
+
+```{r xai-shap}
+set.seed(42)
+bg_X <- train_xai %>%
+  dplyr::select(-target) %>%
+  dplyr::slice_sample(n = 50)
+
+shap_values <- kernelshap::kernelshap(
+  rf_xai,
+  X = X_sub,
+  bg_X = bg_X,
+  pred_fun = pred_purchase,
+  verbose = FALSE
+)
+
+sv <- shapviz::shapviz(shap_values)
+baseline_val <- shapviz::get_baseline(sv)
+
+cat(sprintf("SHAP values computed for %d test sessions. Baseline prediction: %.3f\n",
+            nrow(X_sub), baseline_val))
+```
+
+#### 8.4.2 Global SHAP summary: bar plot & beeswarm
+
+- **Bar plot:** Mean absolute SHAP value per feature (global importance).
+- **Beeswarm:** Each point is a session. x-axis: SHAP value (> 0 increases, < 0 decreases the purchase probability). Color: actual feature value (**yellow = high, purple = low**). For categorical features (`Month`, `VisitorType`) the color only reflects the order of the factor levels and is not to be interpreted as high/low.
+
+```{r xai-shap-global, fig.width=10, fig.height=5}
+p_bar <- shapviz::sv_importance(sv, kind = "bar", fill = my_palette[1]) +
+  labs(title = "Global SHAP importance", x = "Mean |SHAP value|")
+
+p_bee <- shapviz::sv_importance(sv, kind = "beeswarm") +
+  labs(title = "SHAP summary beeswarm", x = "SHAP value (impact on P(purchase))")
+
+print(p_bar)
+print(p_bee)
+```
+
+> **Findings from the beeswarm plot:**
+>
+> - **`PageValues`:** Sessions with `PageValues = 0` (large purple cloud on the left) lower the purchase probability by about 7 percentage points. Positive values, in contrast, raise it by up to about 60 percentage points. The feature therefore acts like a "switch".
+> - **`Month`:** The orange points on the right are November sessions (+3 to +15 percentage points). Most other months are slightly in the negative range.
+> - **`ExitRates`:** Low exit rates (purple) have a long positive tail. High exit rates lower the probability slightly.
+> - **`VisitorType`:** `New_Visitor` (purple) raises the purchase probability slightly, `Returning_Visitor` (yellow) lowers it minimally. This matches the raw data (about 25% vs. 14% purchase rate).
+> - The remaining features scatter tightly around 0 and play only a minor role for the model.
+
+#### 8.4.3 SHAP dependence plots
+
+```{r xai-shap-dependence, fig.width=11, fig.height=4.5}
+p_dep_pv <- shapviz::sv_dependence(sv, v = "PageValues", color_var = "ExitRates") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  labs(title = "SHAP dependence: PageValues", y = "SHAP value for PageValues")
+
+p_dep_month <- shapviz::sv_dependence(sv, v = "Month", color_var = NULL) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  labs(title = "SHAP dependence: month", y = "SHAP value for Month")
+
+gridExtra::grid.arrange(p_dep_pv, p_dep_month, ncol = 2)
+```
+
+> **Interpretation:**
+>
+> - **`PageValues`:** A clear jump from about −0.07 (at 0) into the positive range. The SHAP value rises steeply up to about 25 and flattens afterwards. This confirms the plateau from the PDP.
+> - **`Month`:** Only November has consistently clearly positive SHAP values. March, May and December are slightly negative, the summer and autumn months around 0.
+
+#### 8.4.4 Local explanations (waterfall plots)
+
+How does the model justify its decision for **individual sessions**? Besides two correctly classified cases, we also look at two **misclassifications**, because it is precisely there that XAI shows why the model is wrong:
+
+1. **True positive:** A purchase that the model predicts with the highest probability.
+2. **True negative:** No purchase, where the model is most certain.
+3. **False negative:** A purchase that the model missed the most.
+4. **False positive:** No purchase, although the model predicts the highest purchase probability.
+
+```{r xai-shap-cases}
+prob_sub <- pred_purchase(rf_xai, X_sub)
+
+cases <- tibble::tibble(row = seq_along(prob_sub), prob = prob_sub, truth = y_sub)
+
+case_tp <- cases %>% dplyr::filter(truth == "purchase")    %>% dplyr::slice_max(prob, n = 1, with_ties = FALSE)
+case_tn <- cases %>% dplyr::filter(truth == "no_purchase") %>% dplyr::slice_min(prob, n = 1, with_ties = FALSE)
+case_fn <- cases %>% dplyr::filter(truth == "purchase")    %>% dplyr::slice_min(prob, n = 1, with_ties = FALSE)
+case_fp <- cases %>% dplyr::filter(truth == "no_purchase") %>% dplyr::slice_max(prob, n = 1, with_ties = FALSE)
+
+dplyr::bind_rows(
+  "True positive" = case_tp, "True negative" = case_tn,
+  "False negative" = case_fn, "False positive" = case_fp,
+  .id = "Case"
+)
+```
+
+```{r xai-shap-waterfall, fig.width=9, fig.height=4.5}
+plot_case <- function(case, label) {
+  shapviz::sv_waterfall(sv, row_id = case$row) +
+    labs(
+      title = sprintf("%s: session #%d (actual: %s)", label, case$row, case$truth),
+      subtitle = sprintf("Predicted purchase probability: %.3f", case$prob)
+    )
+}
+
+plot_case(case_tp, "True positive")
+plot_case(case_tn, "True negative")
+plot_case(case_fn, "False negative")
+plot_case(case_fp, "False positive")
+```
+
+> **Interpretation of the individual cases:**
+>
+> 1. **True positive:** A high `PageValues` value lifts the prediction almost on its own from the baseline (about 14%) to over 90%. Low exit and bounce rates as well as `New_Visitor` reinforce this.
+> 2. **True negative:** `PageValues = 0`, the month of May and a high exit rate push the prediction to practically 0.
+> 3. **False negative:** This session ended with a purchase but had `PageValues = 0`. The model therefore lowers the probability considerably and predicts only about 5%. Purchases without a prior visit to valuable pages are hardly recognizable for the model.
+> 4. **False positive:** Here the reverse case applies: a high `PageValues` value (about 55) and a bounce rate of 0 lead to about 78% purchase probability, although no purchase took place.
+>
+> Both misclassifications are **caused by `PageValues`**. The model relies heavily on this one feature: when it "lies", the model is wrong.
+
+---
+
+### 8.5 Summary of the XAI methods
+
+| Criterion | Permutation importance (PFI) | Partial dependence (PDP/ICE) | SHAP values |
+|:---|:---|:---|:---|
+| **Explanation level** | Purely global | Global (PDP) + per session (ICE) | Local (per session) + globally aggregable |
+| **Information content** | How much AUC is lost when the feature is destroyed | Functional shape of the prediction across the value range | Additive contribution of each feature relative to the baseline |
+| **Direction of effect** | No (magnitude only) | Yes (curve shape / thresholds) | Yes (positive vs. negative influence) |
+| **Handling of correlations** | Underestimates correlated features (`ExitRates`/`BounceRates`) | Prone to unrealistic combinations | Distributes the contribution among correlated features |
+| **Computational cost** | Moderate | Low to moderate | High (here about 5 minutes for 300 sessions) |
+
+---
+
+# 9. Conclusion
+
+1. **Feature selection:** Of 53 (dummy-encoded) features, a few are enough. A random forest with only 10 selected features reaches the same test AUC (about 0.93) as the model with all 53 features. Filter, RFE and forward selection consistently select `PageValues`, `ExitRates`/`BounceRates`, `ProductRelated`, `Administrative` and `Month` (especially November).
+2. **`PageValues` is the central feature:** All XAI methods show that the model mainly pays attention to whether a session visited valuable pages (`PageValues > 0`). The effect saturates from about 20.
+3. **Seasonality:** In November the purchase probability is clearly higher, all other features being equal.
+4. **Interaction:** A low exit rate increases the purchase probability only in sessions with positive `PageValues`.
+5. **Critical assessment:** The strong dependence on `PageValues` is methodologically critical. In Google Analytics this value is calculated from pages visited **before a completed transaction** and thus partly depends on the purchase itself (possible **data leakage**). The misclassifications in 8.4.4 also show that the model hardly recognizes purchases without `PageValues`.
+
+---
+
+# 10. Clean Up the Parallel Environment
+
+```{r teardown}
+stopCluster(cl)
+registerDoSEQ()
+cat("Cluster stopped.\n")
+```
